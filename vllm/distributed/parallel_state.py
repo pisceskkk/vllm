@@ -1736,6 +1736,29 @@ def get_pcp_group() -> GroupCoordinator:
     return _PCP
 
 
+@contextmanager
+def pcp_as_tp() -> Iterator[None]:
+    """Bind the PCP group as the TP group for Mamba layer construction.
+
+    With PCP enabled and TP=1, Mamba layers shard heads across the PCP group.
+    Within this context, `get_tp_group()` returns `_PCP` so standard TP layers
+    and sharded weight loaders partition across PCP ranks. Without a multi-rank
+    PCP group (PCP=1, unit tests), the context does nothing.
+    """
+    global _TP
+    if _PCP is None or _PCP.world_size <= 1 or _TP is _PCP:
+        yield
+        return
+    assert _TP is not None and _TP.world_size == 1, (
+        "pcp_as_tp() requires tensor_parallel_size == 1"
+    )
+    tp_group, _TP = _TP, _PCP
+    try:
+        yield
+    finally:
+        _TP = tp_group
+
+
 def _aiter_registers_graph_buffers(group: GroupCoordinator) -> bool:
     comm = getattr(group.device_communicator, "aiter_ar_comm", None)
     return comm is not None and comm.registers_graph_buffers
@@ -2663,12 +2686,7 @@ def cleanup_dist_env_and_memory(shutdown_ray: bool = False):
 
             reset_buffer_cache()
         torch.accelerator.empty_cache()
-        try:
-            torch.accelerator.empty_host_cache()
-        except AttributeError:
-            logger.warning(
-                "torch.accelerator.empty_host_cache() only available in Pytorch >=2.9"
-            )
+        torch.accelerator.empty_host_cache()
 
     logger.debug_once("[shutdown] Distributed: cleanup complete")
 
