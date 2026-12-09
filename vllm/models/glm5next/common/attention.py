@@ -16,7 +16,6 @@ from vllm.config import (
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
-from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -50,8 +49,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     MLAAttentionSpec,
 )
-
-logger = init_logger(__name__)
 
 # Shared torch.compile config for the indexer's small-kernel leaves. The MLA
 # indexer runs under breakable-CG (CompilationMode.NONE), which blocks FX-graph
@@ -616,6 +613,7 @@ class Glm5NextMLAAttention(nn.Module):
             fuse_qkv_rmsnorm=True,
             shardq_eligible=shardq_eligible,
         )
+        self.mla_attn.mla_attn.supports_sparse_pcp_cudagraph = self.is_v32
 
     def forward(
         self, hidden_states: torch.Tensor, positions: torch.Tensor

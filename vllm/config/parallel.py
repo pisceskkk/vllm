@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
+import enum
 import os
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 from functools import cache
 from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
 import regex as re
 import torch
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, PositiveInt, field_validator, model_validator
 from torch.distributed import ProcessGroup, ReduceOp, Store
 
 import vllm.envs as envs
@@ -41,6 +43,24 @@ def get_min_num_redundant_experts(num_logical_experts: int, ep_size: int) -> int
     return (-num_logical_experts) % ep_size
 
 
+class ParallelGroup(enum.StrEnum):
+    """Layers whose parallelism can differ from the rest of the model's. A group
+    is named by its path, and one without a size of its own uses its parent's."""
+
+    MAMBA = "mamba"
+
+    @classmethod
+    def _missing_(cls, value: object) -> "ParallelGroup | None":
+        # `-tp.<group>` names a group by the last component of its path.
+        return next((g for g in cls if g.rpartition(".")[2] == value), None)
+
+    @property
+    def parent(self) -> "ParallelGroup | None":
+        path = self.rpartition(".")[0]
+        return ParallelGroup(path) if path else None
+
+
+ParallelGroupSizes = dict[ParallelGroup, PositiveInt]
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
@@ -61,6 +81,7 @@ All2AllBackend = Literal[
     "moonep",
     "mori",
     "nixl_ep",
+    "mooncake_ep",
     "allgather_reducescatter",
     "alltoall_batched",
     "flashinfer_all2allv",  # temporary alias for flashinfer_nvlink_two_sided
@@ -209,9 +230,9 @@ class EPLBConfig:
     Interval for logging the balancedness.
     """
     use_async: bool = True
-    """
-    Whether to use non-blocking EPLB.
-    """
+    """Whether to use non-blocking EPLB. Async policy computation runs in a
+    persistent CPU subprocess per worker. The policy and its CPU inputs must
+    be serializable. Synchronous and profiling calls stay in the worker."""
 
     policy: EPLBPolicyOption | str | None = None
     """Built-in or platform-defined policy name. None selects the platform default
@@ -252,9 +273,15 @@ class ParallelConfig:
     """Number of pipeline parallel groups."""
     tensor_parallel_size: int = Field(default=1, ge=1)
     """Number of tensor parallel groups."""
+    tensor_parallel_group_sizes: ParallelGroupSizes = Field(default_factory=dict)
+    """TP size of a parallelism group's layers (`-tp.<group>`)."""
     prefill_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that split prefill sequence computation. PCP expands
     the process world size but does not increase the KV-cache shard count."""
+    prefill_context_parallel_group_sizes: ParallelGroupSizes = Field(
+        default_factory=dict
+    )
+    """PCP size of a parallelism group's layers (`-pcp.<group>`)."""
     data_parallel_size: int = Field(default=1, ge=1)
     """Number of data parallel groups. MoE layers will be sharded according to
     the product of the tensor, prefill-context, and data parallel sizes."""
@@ -271,6 +298,12 @@ class ParallelConfig:
     """IP of the data parallel master."""
     data_parallel_rpc_port: int = Field(default=29550, ge=1, le=65535)
     """Fixed port for data parallel messaging, shared by all nodes."""
+    data_parallel_coordinator_startup_timeout_seconds: int = Field(
+        default=120, gt=0, le=2_147_483
+    )
+    """Seconds the frontend waits for the DP coordinator to report its ZMQ
+    socket addresses at startup. The wait must fit in a signed 32-bit
+    millisecond count."""
     dp_sync_interval: int = Field(default=16, ge=1)
     """Steps between DP finish-sync all-reduces; must match across DP ranks."""
     data_parallel_master_port: int = 29500
@@ -352,6 +385,7 @@ class ParallelConfig:
       EPv1 otherwise, picking the EPv1 inter-node kernel from the token budget
       (see `VLLM_MORI_DISPATCH_INTER_KERNEL_SWITCH_THRESHOLD`)
     - "nixl_ep": Use nixl-ep kernels
+    - "mooncake_ep": Use Mooncake EP low-latency kernels with elastic buffers
     - "flashinfer_nvlink_one_sided": Use flashinfer high-throughput a2a kernels
     - "flashinfer_nvlink_two_sided": Use flashinfer two-sided kernels for mnnvl
     - "passthrough": No all2all at all: the MoE backend dispatches and combines
@@ -549,7 +583,13 @@ class ParallelConfig:
     decode_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that shard the decode KV cache. DCP does not expand
     the process world size. Without PCP, DCP reuses TP ranks. With PCP, DCP
-    either spans the PCP axis or the full TP x PCP block."""
+    either spans the PCP axis or the full TP x PCP block. GQA models whose
+    attention kernels and KV cache layout support groups spanning whole KV
+    heads can declare `supports_multi_kv_head_dcp = True` on the model class."""
+    decode_context_parallel_group_sizes: ParallelGroupSizes = Field(
+        default_factory=dict
+    )
+    """DCP size of a parallelism group's layers (`-dcp.<group>`)."""
 
     dcp_kv_cache_interleave_size: int = 1
     """
@@ -593,12 +633,12 @@ class ParallelConfig:
     Block_size should be divisible by cp_kv_cache_interleave_size.
 
     When --cp-kv-cache-interleave-size is omitted (None), the interleave size
-    is resolved automatically based on NIXL transfer requirements.
+    is resolved automatically based on NIXL or MoRIIO transfer requirements.
     Explicit settings take priority.
     """
 
     _allow_auto_resolve_cp_interleave_size: bool = True
-    """Whether NIXL may select the interleave size automatically."""
+    """Whether NIXL or MoRIIO may select the interleave size automatically."""
 
     data_parallel_index: int = Field(init=False)
     """Equal to the data parallel rank but not used for torch process groups
@@ -756,6 +796,27 @@ class ParallelConfig:
         tp = self.tensor_parallel_size
         pcp = self.prefill_context_parallel_size
         dcp = self.decode_context_parallel_size
+        allowed_tp_sizes = {
+            ParallelGroup.MAMBA: {tp * pcp},
+        }
+        for group, size in self.tensor_parallel_group_sizes.items():
+            allowed = allowed_tp_sizes.get(group, {tp})
+            if size not in allowed:
+                raise ValueError(f"tp.{group}={size} must be one of {sorted(allowed)}.")
+        for group, qp in self.prefill_context_parallel_group_sizes.items():
+            if qp == 1:
+                continue
+            raise ValueError(f"pcp.{group}={qp} must be 1.")
+        for group, group_dcp in self.decode_context_parallel_group_sizes.items():
+            if group_dcp == 1:
+                continue
+            raise ValueError(f"dcp.{group}={group_dcp} must be 1.")
+        if pcp > 1 and (
+            ParallelGroup.MAMBA in self.tensor_parallel_group_sizes
+            or ParallelGroup.MAMBA in self.prefill_context_parallel_group_sizes
+        ):
+            self.tensor_parallel_group_sizes.setdefault(ParallelGroup.MAMBA, tp * pcp)
+            self.prefill_context_parallel_group_sizes.setdefault(ParallelGroup.MAMBA, 1)
         if pcp == 1:
             # DCP reuses the TP ranks when PCP is disabled.
             if tp % dcp != 0:
@@ -769,6 +830,28 @@ class ParallelConfig:
             )
 
         return self
+
+    def for_group(self, group: ParallelGroup | None) -> Self:
+        """This config with the sizes of the layers in parallelism group
+        `group`: each its own, or else its parent's."""
+        if group is None:
+            return self
+        parent = self.for_group(group.parent)
+        config = copy.copy(self)
+        config.prefill_context_parallel_size = (
+            self.prefill_context_parallel_group_sizes.get(
+                group, parent.prefill_context_parallel_size
+            )
+        )
+        config.decode_context_parallel_size = (
+            self.decode_context_parallel_group_sizes.get(
+                group, parent.decode_context_parallel_size
+            )
+        )
+        config.tensor_parallel_size = self.tensor_parallel_group_sizes.get(
+            group, parent.tensor_parallel_size
+        )
+        return config
 
     def compute_eplb_num_redundant_experts(self, num_logical_experts: int) -> None:
         """Compute and set num_redundant_experts if not explicitly specified.
@@ -923,15 +1006,6 @@ class ParallelConfig:
     def stateless_init_dp_group(
         self, return_store: bool = False
     ) -> ProcessGroup | tuple[ProcessGroup, Store]:
-        # NOTE: In high-concurrency scenarios multiple processes
-        # can pick the same (currently free) port through a race
-        # condition when calling `get_open_port()`. When the first
-        # process binds the port the others will subsequently fail
-        # with `torch.distributed.DistNetworkError: EADDRINUSE`.
-        # To make the initialization more robust we retry a few times
-        # with a fresh port whenever this specific error is observed.
-        from torch.distributed import DistNetworkError
-
         from vllm.distributed.utils import (
             stateless_init_torch_distributed_process_group,
         )
@@ -940,33 +1014,21 @@ class ParallelConfig:
         # rank startup would trip it. The sentinel applies it after startup.
         timeout = self.effective_cpu_distributed_timeout
 
-        max_retries = 5
-        last_exc: Exception | None = None
-        for _ in range(max_retries):
-            try:
-                port, listen_socket = self._pick_stateless_dp_port()
-                # use gloo since the engine process might not have cuda device
-                return stateless_init_torch_distributed_process_group(
-                    self.data_parallel_master_ip,
-                    port,
-                    self.data_parallel_rank,
-                    self.data_parallel_size,
-                    backend="gloo",
-                    return_store=return_store,
-                    listen_socket=listen_socket,
-                    timeout=timeout,
-                )
-            except DistNetworkError as e:
-                # We only want to retry when the root cause is EADDRINUSE.
-                if "EADDRINUSE" in str(e):
-                    logger.warning("Address already in use. Retrying with a new port.")
-                    last_exc = e
-                    continue  # try again with a new port
-                raise e
-
-        # If we get here all retries have failed.
-        assert last_exc is not None
-        raise last_exc
+        # Without a coordination store every rank derives the same initial
+        # port. Rebinding on the leader would leave peers waiting on the stale
+        # port, so fail fast rather than allowing a leader-only retry.
+        port, listen_socket = self._pick_stateless_dp_port()
+        # use gloo since the engine process might not have cuda device
+        return stateless_init_torch_distributed_process_group(
+            self.data_parallel_master_ip,
+            port,
+            self.data_parallel_rank,
+            self.data_parallel_size,
+            backend="gloo",
+            return_store=return_store,
+            listen_socket=listen_socket,
+            timeout=timeout,
+        )
 
     # The all_reduce at the end of attention (during o_proj) means that
     # inputs are replicated across each rank of the tensor parallel group.
@@ -991,6 +1053,7 @@ class ParallelConfig:
                 "mori_low_latency",
                 "mori",
                 "nixl_ep",
+                "mooncake_ep",
             )
             and self.enable_expert_parallel
             and self.tensor_parallel_size > 1
@@ -1013,6 +1076,7 @@ class ParallelConfig:
             in (
                 "deepep_low_latency",
                 "nixl_ep",
+                "mooncake_ep",
                 "alltoall_batched",
             )
             and self.enable_expert_parallel
@@ -1082,31 +1146,56 @@ class ParallelConfig:
         return aggregated_has_unfinished
 
     def sync_dp_state(
-        self, dp_group: ProcessGroup, has_unfinished: bool, pending_pause: bool
-    ) -> tuple[bool, bool]:
+        self,
+        dp_group: ProcessGroup,
+        has_unfinished: bool,
+        pending_pause: bool,
+        scheduler_state: Sequence[float] | None = None,
+    ) -> tuple[bool, bool, list[list[float]] | None]:
         """Combined all-reduce for DP state synchronization.
 
         Uses a single SUM all-reduce on a 2-element tensor:
-          [0] = 1 if this rank has unfinished work, else 0.
-                SUM > 0 ≡ logical OR across ranks → any rank has work.
-          [1] = 1 if this rank has a pending pause request, else 0.
+          `[0]` = 1 if this rank has unfinished work, else 0.
+                SUM > 0 ≡ logical OR across ranks -> any rank has work.
+          `[1]` = 1 if this rank has a pending pause request, else 0.
                 SUM == dp_size ≡ all ranks reached pause consensus.
 
         has_unfinished_global is true if any rank has unfinished work,
         or if some ranks are waiting for a pause consensus.
 
+        `scheduler_state`, if given, is all-gathered in the same all-reduce:
+        each rank writes it into its own slot of a zeroed
+        `[dp_size, len(scheduler_state)]` block appended to the tensor. Every
+        rank must pass a sequence of the same length.
+
         Returns:
-            (has_unfinished_global, pause_consensus)
+            (has_unfinished_global, pause_consensus, scheduler_states), where
+            scheduler_states holds every rank's `scheduler_state` in rank
+            order, or is None when not given.
 
         """
-        tensor = torch.tensor(
-            [int(has_unfinished), int(pending_pause)], dtype=torch.int32, device="cpu"
-        )
-        cpu_all_reduce_(tensor, dp_group, timeout=self.cpu_distributed_timeout)
         dp_size = dp_group.size()
-        pause_count = tensor[1].item()
+        if scheduler_state is None:
+            tensor = torch.tensor(
+                [int(has_unfinished), int(pending_pause)],
+                dtype=torch.int32,
+                device="cpu",
+            )
+        else:
+            n = len(scheduler_state)
+            buf = [0.0] * (2 + dp_size * n)
+            buf[0] = float(has_unfinished)
+            buf[1] = float(pending_pause)
+            start = 2 + dp_group.rank() * n
+            buf[start : start + n] = scheduler_state
+            tensor = torch.tensor(buf, dtype=torch.float64, device="cpu")
+        cpu_all_reduce_(tensor, dp_group, timeout=self.cpu_distributed_timeout)
+        scheduler_states = (
+            None if scheduler_state is None else tensor[2:].view(dp_size, n).tolist()
+        )
+        pause_count = int(tensor[1].item())
         has_unfinished_global = tensor[0].item() > 0 or pause_count % dp_size != 0
-        return has_unfinished_global, pause_count == dp_size
+        return has_unfinished_global, pause_count == dp_size, scheduler_states
 
     @staticmethod
     def sync_kv_cache_memory_size(dp_group: ProcessGroup, kv_cache_memory: int) -> int:
@@ -1145,12 +1234,15 @@ class ParallelConfig:
             "_data_parallel_master_port_list",
             "_coord_store_port",
             "data_parallel_rpc_port",
+            "data_parallel_coordinator_startup_timeout_seconds",
             "rank",
             "master_addr",
             "master_port",
             "node_rank",
             "nnodes",
             "max_parallel_loading_workers",
+            "distributed_timeout_seconds",
+            "cpu_distributed_timeout_seconds",
             "disable_custom_all_reduce",
             "enable_shm_tensor_arena",
             "ray_workers_use_nsight",

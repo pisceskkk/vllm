@@ -10,7 +10,12 @@ from torch import nn
 from transformers import Glm5NextTextConfig
 
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    ParallelConfig,
+    ParallelGroup,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import (
     get_ep_group,
@@ -134,10 +139,6 @@ def get_sparse_topk_buffer_width(config: Glm5NextTextConfig) -> int:
     assert kpool is not None
     return round_up(topk + kpool - 1, 128)
 
-
-_MHC_TAU = 0.05
-"""mHC routing temperature. A GLM-5.3-Flash trained value that neither the
-checkpoint nor `Glm5NextTextConfig` carries."""
 
 _MHC_POST_MULT_VALUE = 2.0
 """mHC post-multiplier. A GLM-5.3-Flash trained value that neither the
@@ -294,9 +295,6 @@ class Glm5NextMoE(nn.Module):
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
 
         self.physical_expert_start = self.ep_rank * self.n_local_physical_experts
-        self.physical_expert_end = (
-            self.physical_expert_start + self.n_local_physical_experts
-        )
 
         swiglu_limit = config.swiglu_limit
         vllm_config = get_current_vllm_config()
@@ -565,8 +563,17 @@ class Glm5NextDecoderLayer(nn.Module):
         # In SP, the attention output projection leaves a partial sum; the
         # decoder-layer reduce_scatter after attention completes it (DSv4 pattern).
         # MTP layers use the non-mHC path which has no sp_reduce_scatter, so
-        # their o_proj must still reduce normally.
-        if self.is_sequence_parallel and not is_mtp_layer:
+        # their o_proj must still reduce normally. Under PCP, Mamba o_proj
+        # already reduces across tp.mamba (TP x PCP) and scatters local tokens.
+        self._attn_uses_sp_reduce_scatter = (
+            self.is_sequence_parallel
+            and not is_mtp_layer
+            and not (
+                isinstance(self.self_attn, Glm5NextLinearAttention)
+                and getattr(self.self_attn, "pcp_size", 1) > 1
+            )
+        )
+        if self._attn_uses_sp_reduce_scatter:
             self.self_attn.o_proj.reduce_results = False
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
@@ -580,8 +587,6 @@ class Glm5NextDecoderLayer(nn.Module):
         self.hc_ffn_fn_split: torch.Tensor | None = None
         if self.mhc and not is_mtp_layer:
             # mhc config
-            self.mhc_num_residual_streams = config.hc_mult
-            self.mhc_tau = _MHC_TAU
             self.hc_eps = config.hc_eps
             self.mhc_sinkhorn_iterations = config.hc_sinkhorn_iters
             self.mhc_post_mult_value = _MHC_POST_MULT_VALUE
@@ -771,7 +776,11 @@ class Glm5NextDecoderLayer(nn.Module):
         )
 
         if self.is_sequence_parallel:
-            x = sp_reduce_scatter(x)
+            x = (
+                sp_reduce_scatter(x)
+                if self._attn_uses_sp_reduce_scatter
+                else sp_shard(x)
+            )
 
         # Fuse post-attn hc_post + pre-FFN hc_pre (+ RMSNorm) into one kernel.
         residual, post, comb, x = self.hc_fused_post_pre(
@@ -1319,7 +1328,12 @@ class Glm5NextForCausalLM(
     ) -> tuple[tuple[int, int], tuple[int, int, int]]:
         parallel_config = vllm_config.parallel_config
         hf_config = vllm_config.model_config.hf_text_config
-        tp_size = parallel_config.tensor_parallel_size
+        mamba_parallel_config = (
+            parallel_config.for_group(ParallelGroup.MAMBA)
+            if hasattr(parallel_config, "for_group")
+            else parallel_config
+        )
+        tp_size = mamba_parallel_config.tensor_parallel_size
         num_spec = (
             vllm_config.speculative_config.num_speculative_tokens
             if vllm_config.speculative_config

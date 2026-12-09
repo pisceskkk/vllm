@@ -54,6 +54,7 @@ class _MMConfig:
     enable_mm_embeds = False
     mm_processor_cache_gb = 1
     mm_hasher_algorithm = "blake3"
+    limit_per_prompt: dict[str, int] = {}
 
     def merge_mm_processor_kwargs(self, kwargs):
         return dict(kwargs)
@@ -161,8 +162,15 @@ def _patch_tensor_parallel_for_linear_layers(monkeypatch, tp_size=1, tp_rank=0):
     monkeypatch.setattr(
         parameter_module, "get_tensor_model_parallel_rank", lambda: tp_rank
     )
+    monkeypatch.setattr(linear_layers, "model_parallel_is_initialized", lambda: True)
     monkeypatch.setattr(
-        linear_layers, "tensor_model_parallel_all_reduce", lambda tensor: tensor
+        linear_layers,
+        "get_tp_group",
+        lambda *_args: SimpleNamespace(
+            world_size=tp_size,
+            rank_in_group=tp_rank,
+            all_reduce=lambda tensor: tensor,
+        ),
     )
 
 
