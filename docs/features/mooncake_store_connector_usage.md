@@ -293,13 +293,13 @@ matching DCP size and physical token interleave (`group.block_size` under
 `MooncakeStoreConnector` (standalone or paired only with
 `SimpleCPUOffloadConnector` in `MultiConnector`), vLLM resolves
 `cp_kv_cache_interleave_size` to the greatest common divisor of the local
-DCP-sharded KV block sizes unless native DCP uses an incompatible MLA backend
-(explicit `FLASHINFER_MLA`, or ROCm MLA with speculative decoding), while
-explicit values take precedence. On CUDA compute capability 10.x (`SM100`)
-dense MLA models under native DCP where automatic backend selection picks
-`FLASHINFER_MLA`, configure an interleave-capable backend (such as
-`FLASH_ATTN_MLA` or `CUTLASS_MLA`), set `--cp-kv-cache-interleave-size 1`, or
-enable `--dcp-gather`. Sliding-window policies
+DCP-sharded KV block sizes, except under native DCP when an MLA group selects
+`FLASHINFER_MLA` (explicitly or by default) or runs on ROCm with speculative
+decoding (which keep `cp_kv_cache_interleave_size` at `1`); explicit values
+always take precedence. To share block-interleaved KV with `--dcp-gather` from
+a native DCP endpoint that defaults to `FLASHINFER_MLA`, select an
+interleave-capable MLA backend (such as `FLASH_ATTN_MLA` or `CUTLASS_MLA`).
+Sliding-window policies
 must agree on their window and retained-token settings. Configure the same
 `cache_prefix` on every sharing endpoint. A different `store_tp_size` fallback
 does not change these MLA keys when DCP is enabled.

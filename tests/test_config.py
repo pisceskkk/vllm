@@ -1251,6 +1251,63 @@ def test_mooncake_store_dcp_interleave_native_mla_backend_guards(
     assert config.parallel_config.cp_kv_cache_interleave_size == expected
 
 
+@pytest.mark.parametrize(
+    ("resolved_backend", "dcp_gather", "expected"),
+    [
+        ("FLASHINFER_MLA", False, 1),
+        ("FLASHINFER_MLA", True, 64),
+        ("FLASH_ATTN_MLA", False, 64),
+        ("CUTLASS_MLA", False, 64),
+        ("TRITON_MLA", False, 64),
+        ("ERROR", False, 64),
+    ],
+)
+def test_mooncake_store_dcp_interleave_auto_resolved_mla_backend(
+    monkeypatch, resolved_backend, dcp_gather, expected
+):
+    seen_selectors = []
+
+    def _fake_get_attn_backend_cls(
+        selected_backend, attn_selector_config, num_heads=None
+    ):
+        seen_selectors.append((selected_backend, attn_selector_config))
+        if resolved_backend == "ERROR":
+            raise RuntimeError("no visible GPU on coordinator")
+        return AttentionBackendEnum[resolved_backend].get_path()
+
+    monkeypatch.setattr("vllm.config.vllm.current_platform.is_rocm", lambda: False)
+    monkeypatch.setattr(
+        "vllm.config.vllm.current_platform.get_attn_backend_cls",
+        _fake_get_attn_backend_cls,
+    )
+    config = VllmConfig(
+        attention_config=AttentionConfig(backend=None),
+        cache_config=CacheConfig(enable_extensible_kv_cache=False),
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            decode_context_parallel_size=2,
+            dcp_gather=dcp_gather,
+            distributed_executor_backend="mp",
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeStoreConnector",
+            kv_role="kv_both",
+        ),
+    )
+    groups = [_make_sharded_mla_group(64)]
+    config.adjust_dcp_kv_cache_interleave_size(groups)
+
+    assert config.parallel_config.cp_kv_cache_interleave_size == expected
+    if not dcp_gather:
+        assert len(seen_selectors) == 1
+        selected_backend, selector_cfg = seen_selectors[0]
+        assert selected_backend is None
+        assert selector_cfg.use_mla is True
+        assert selector_cfg.use_dcp is True
+        assert selector_cfg.block_size is None
+
+
 def test_mooncake_store_dcp_interleave_heterogeneous_and_non_sharded_groups():
     def _make_cfg(explicit_interleave: int | None = None) -> VllmConfig:
         return VllmConfig(
