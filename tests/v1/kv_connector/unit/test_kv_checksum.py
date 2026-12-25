@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_checksum import checksum
 from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     MAX_KV_HEADS_PER_LAYER,
@@ -36,6 +36,7 @@ from vllm.distributed.kv_transfer.kv_checksum.worker import (
     _group_fingerprint,
     _mamba_components,
     _UnsupportedGroupError,
+    create_kv_checksum_worker,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     KVOutputAggregator,
@@ -1077,3 +1078,18 @@ def test_mamba_component_with_uneven_replicas_is_unsupported():
     spec = _mamba_spec(((1,),), (torch.float32,), component_specs=(("state", part),))
     with pytest.raises(_UnsupportedGroupError, match="does not divide TP 4"):
         _mamba_components(spec, 4)
+
+
+def test_checksum_rejects_gather_before_distributed_init():
+    config = VllmConfig()
+    config.parallel_config = ParallelConfig(
+        tensor_parallel_size=4,
+        decode_context_parallel_size=4,
+        dcp_gather=True,
+        distributed_executor_backend="mp",
+    )
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_producer", enable_kv_checksum=True
+    )
+    with pytest.raises(NotImplementedError, match="DCP gather"):
+        create_kv_checksum_worker(config, KVCacheConfig(1, [], []), {})

@@ -27,7 +27,7 @@ def supports_fused_kv_insert(attn_layer: torch.nn.Module) -> bool:
     FlashInfer prefill attends over the raw new-token k/v.
     """
     parallel_config = get_current_vllm_config().parallel_config
-    if parallel_config.decode_context_parallel_size > 1:
+    if parallel_config.attention_dcp_size > 1:
         return False
     if attn_layer.attn_backend.forward_includes_kv_cache_update:
         return False

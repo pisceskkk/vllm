@@ -322,7 +322,7 @@ class FlashInferMLAMetadataBuilder(MLACommonMetadataBuilder[FlashInferMLAMetadat
         device: torch.device,
     ) -> None:
         parallel_config = vllm_config.parallel_config
-        dcp_size = parallel_config.decode_context_parallel_size
+        dcp_size = parallel_config.attention_dcp_size
         interleave_size = parallel_config.cp_kv_cache_interleave_size
         if dcp_size > 1 and interleave_size != 1:
             raise ValueError(

@@ -701,7 +701,7 @@ def _aiter_mla_small_head_mode() -> str:
 
 def _adaptive_dcp_verify_unsupported_reason(vllm_config: VllmConfig) -> str | None:
     parallel_config = vllm_config.parallel_config
-    dcp_world_size = parallel_config.decode_context_parallel_size
+    dcp_world_size = parallel_config.attention_dcp_size
     if dcp_world_size == 1:
         return None
     cp_interleave = parallel_config.cp_kv_cache_interleave_size
@@ -1057,15 +1057,15 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
     ):
         parallel_config = vllm_config.parallel_config
         supports_segmented_dcp_verify = _segmented_dcp_verify_supported(
-            parallel_config.decode_context_parallel_size,
+            parallel_config.attention_dcp_size,
             parallel_config.cp_kv_cache_interleave_size,
         )
         supports_triton_dcp_verify = _triton_dcp_verify_supported(
-            parallel_config.decode_context_parallel_size,
+            parallel_config.attention_dcp_size,
             parallel_config.cp_kv_cache_interleave_size,
         )
         asm_dcp_verify_config = _asm_dcp_verify_configured(
-            parallel_config.decode_context_parallel_size,
+            parallel_config.attention_dcp_size,
             parallel_config.cp_kv_cache_interleave_size,
             multi_token_decode=vllm_config.speculative_config is not None,
         )

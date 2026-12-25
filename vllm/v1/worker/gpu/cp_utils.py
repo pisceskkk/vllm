@@ -18,7 +18,7 @@ def check_attention_cp_compatibility(
     target_layer_names: set[str] | None = None,
 ) -> None:
     pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-    dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+    dcp_size = vllm_config.parallel_config.attention_dcp_size
     interleave_size = vllm_config.parallel_config.cp_kv_cache_interleave_size
     if pcp_size * dcp_size > 1:
         compilation_config = getattr(vllm_config, "compilation_config", None)

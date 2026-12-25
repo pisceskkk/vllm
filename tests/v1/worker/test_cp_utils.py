@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, ParallelConfig
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.attention.ops.dcp import (
     should_skip_dcp_context_attention,
@@ -19,10 +19,11 @@ def test_cp_checks_allow_a_replicated_draft_backend_without_dcp(monkeypatch):
     from vllm.v1.worker.gpu import cp_utils
 
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=1,
+        parallel_config=ParallelConfig(
             decode_context_parallel_size=4,
             cp_kv_cache_interleave_size=16,
+            tensor_parallel_size=4,
+            distributed_executor_backend="mp",
         ),
         speculative_config=object(),
     )
@@ -73,10 +74,11 @@ def test_sparse_mla_pcp_cudagraph_check(
     if supported is not None:
         layer.supports_sparse_pcp_cudagraph = supported
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
+        parallel_config=ParallelConfig(
             prefill_context_parallel_size=2,
             decode_context_parallel_size=dcp_size,
-            cp_kv_cache_interleave_size=1,
+            tensor_parallel_size=dcp_size,
+            distributed_executor_backend="mp",
         ),
         speculative_config=None,
         compilation_config=SimpleNamespace(cudagraph_mode=cudagraph_mode),

@@ -140,7 +140,7 @@ class FlashInferMLASparseTRTLLMBackend(_FlashInferMLASparseBackendBase):
         parallel_config = vllm_config.parallel_config
         if (
             parallel_config.prefill_context_parallel_size > 1
-            and parallel_config.decode_context_parallel_size > 1
+            and parallel_config.attention_dcp_size > 1
         ):
             return (
                 f"{cls.get_name()} does not support combined PCP+DCP; "
@@ -534,8 +534,7 @@ def use_prims_ts(vllm_config: VllmConfig, kv_cache_dtype: str) -> bool:
     kernel = vllm_config.kernel_config.flashinfer_sparse_mla_kernel
     required = kv_cache_dtype == "nvfp4_ds_mla" or kernel == "prims_ts"
     if not required and (
-        kernel == "trtllm"
-        or vllm_config.parallel_config.decode_context_parallel_size <= 1
+        kernel == "trtllm" or vllm_config.parallel_config.attention_dcp_size <= 1
     ):
         return False
     reason = _prims_ts_unsupported_reason(vllm_config, kv_cache_dtype)

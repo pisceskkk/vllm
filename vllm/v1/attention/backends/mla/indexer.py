@@ -568,7 +568,7 @@ class BuildPrefillChunkMetadataKernel(
         max_tokens = max(1, min(vllm_config.scheduler_config.max_num_batched_tokens, 8))
         hf_text_config = vllm_config.model_config.hf_text_config
         parallel_config = vllm_config.parallel_config
-        dcp_world = parallel_config.decode_context_parallel_size
+        dcp_world = parallel_config.attention_dcp_size
         dcp_interleave = parallel_config.cp_kv_cache_interleave_size
         dcp_rank = get_dcp_group().rank_in_group if dcp_world > 1 else 0
         dcp_cases = [dict(DCP_RANK=dcp_rank, DCP_WORLD=dcp_world)]
@@ -1038,7 +1038,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         super().__init__(*args, **kwargs)
         scheduler_config = self.vllm_config.scheduler_config
         parallel_config = self.vllm_config.parallel_config
-        self.dcp_world_size = parallel_config.decode_context_parallel_size
+        self.dcp_world_size = parallel_config.attention_dcp_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
         self.pcp_world_size = parallel_config.prefill_context_parallel_size
         self.use_pcp = self.pcp_world_size > 1

@@ -1140,8 +1140,8 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             # rank, so the all-gathered output takes num_decode_tokens +
             # W*ceil(P/W) rows, at most W-1 more than num_actual_tokens.
             dcp_kg_slack = (
-                parallel_config.decode_context_parallel_size - 1
-                if parallel_config.decode_context_parallel_size > 1
+                parallel_config.attention_dcp_size - 1
+                if parallel_config.attention_dcp_size > 1
                 else 0
             )
             self.topk_indices_buffer = torch.empty(

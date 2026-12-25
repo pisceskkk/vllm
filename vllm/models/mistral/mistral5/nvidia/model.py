@@ -565,7 +565,7 @@ class Mistral5Model(nn.Module):
         fuse_wide_ar = is_fused_allreduce_wide_residual_enabled(
             config.hidden_size,
             tp_size=parallel_config.tensor_parallel_size,
-            dcp_size=parallel_config.decode_context_parallel_size,
+            dcp_size=parallel_config.attention_dcp_size,
         )
         if fuse_wide_ar:
             fuse_wide_ar = warmup_fused_allreduce_wide_residual(

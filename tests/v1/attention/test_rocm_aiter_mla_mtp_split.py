@@ -9,6 +9,7 @@ from unittest import mock
 import pytest
 import torch
 
+from vllm.config import ParallelConfig
 from vllm.platforms import current_platform
 
 if not current_platform.is_rocm():
@@ -1130,10 +1131,8 @@ def test_builder_init_sizes_decode_metadata_and_filters_dcp_maps(
             method=spec_method,
             num_speculative_tokens=3,
         ),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=8,
-            decode_context_parallel_size=1,
-            cp_kv_cache_interleave_size=1,
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=8, distributed_executor_backend="mp"
         ),
         model_config=SimpleNamespace(
             max_model_len=16,
@@ -1275,10 +1274,8 @@ def test_builder_sizes_metadata_for_every_decode_qlen(monkeypatch):
         speculative_config=SimpleNamespace(
             method="deepseek_mtp", num_speculative_tokens=7
         ),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=4,
-            decode_context_parallel_size=1,
-            cp_kv_cache_interleave_size=1,
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=4, distributed_executor_backend="mp"
         ),
         model_config=SimpleNamespace(
             max_model_len=16,
@@ -1373,11 +1370,7 @@ def test_builder_sizes_metadata_for_the_padded_head_count(
         speculative_config=SimpleNamespace(
             method="deepseek_mtp", num_speculative_tokens=1, parallel_drafting=False
         ),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=1,
-            decode_context_parallel_size=1,
-            cp_kv_cache_interleave_size=1,
-        ),
+        parallel_config=ParallelConfig(),
         model_config=SimpleNamespace(
             max_model_len=16,
             dtype=torch.bfloat16,
@@ -2094,9 +2087,11 @@ def _adaptive_config(
             enable_adaptive_verification=adaptive,
             max_num_new_slots_for_drafting=0,
         ),
-        parallel_config=SimpleNamespace(
+        parallel_config=ParallelConfig(
             decode_context_parallel_size=dcp,
             cp_kv_cache_interleave_size=cp_interleave,
+            tensor_parallel_size=dcp,
+            distributed_executor_backend="mp",
         ),
     )
 

@@ -8,7 +8,7 @@ import torch
 
 from tests.v1.attention.utils import create_vllm_config
 from tests.v1.core.utils import new_kv_cache_group
-from vllm.config import SpeculativeConfig
+from vllm.config import ParallelConfig, SpeculativeConfig
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonMetadataBuilder,
 )
@@ -405,14 +405,16 @@ def test_indexer_warmup_normalizes_zero_compress_ratios():
                 compress_ratios=[0, 0, 4, 128, 0], index_kpool=32
             )
         ),
-        parallel_config=SimpleNamespace(
-            decode_context_parallel_size=1,
-            prefill_context_parallel_size=1,
-            cp_kv_cache_interleave_size=1,
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=4,
+            decode_context_parallel_size=4,
+            dcp_gather=True,
+            distributed_executor_backend="mp",
         ),
     )
 
     keys = BuildPrefillChunkMetadataKernel().get_warmup_keys(config)
+    assert {key.dcp_world for key in keys} == {1}
 
     assert {key.compress_ratio for key in keys} == {1, 4, 32, 128}
     assert {(key.query_slice_start, key.query_slice_stop) for key in keys} == {
@@ -439,10 +441,11 @@ def test_indexer_warmup_includes_pcp_normalized_dcp_key(
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(compress_ratios=[32], index_kpool=32)
         ),
-        parallel_config=SimpleNamespace(
+        parallel_config=ParallelConfig(
             decode_context_parallel_size=4,
             prefill_context_parallel_size=pcp,
-            cp_kv_cache_interleave_size=1,
+            tensor_parallel_size=4,
+            distributed_executor_backend="mp",
         ),
     )
 
@@ -465,13 +468,17 @@ def test_compressed_slot_mapping_warmup_includes_index_kpool():
     config = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=256),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_kpool=32)),
-        parallel_config=SimpleNamespace(
-            decode_context_parallel_size=1, cp_kv_cache_interleave_size=1
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=4,
+            decode_context_parallel_size=4,
+            dcp_gather=True,
+            distributed_executor_backend="mp",
         ),
     )
 
     keys = CompressedSlotMappingKernel().get_warmup_keys(config)
     assert {(key.compress_ratio, key.block_size) for key in keys} == {(32, 2)}
+    assert {key.dcp_world_size for key in keys} == {1}
 
 
 @requires_accelerator
@@ -565,11 +572,7 @@ def test_index_conversion_warmup_uses_physical_block_stride():
             max_model_len=1024,
             hf_text_config=SimpleNamespace(index_topk=2048),
         ),
-        parallel_config=SimpleNamespace(
-            decode_context_parallel_size=1,
-            prefill_context_parallel_size=1,
-            cp_kv_cache_interleave_size=1,
-        ),
+        parallel_config=ParallelConfig(),
     )
 
     keys = ConvertReqIndexToGlobalIndexKernel().get_warmup_keys(

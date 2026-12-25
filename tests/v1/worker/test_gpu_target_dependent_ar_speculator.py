@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models import supports_multimodal_embeddings
 from vllm.model_executor.models.exaone4_5_mtp import Exaone4_5_MTP
@@ -202,12 +203,7 @@ def test_speculator_uses_draft_model_hidden_size(monkeypatch, hc_mult, expected)
             dtype=torch.float32,
             use_fp64_gumbel=False,
         ),
-        parallel_config=SimpleNamespace(
-            data_parallel_size=1,
-            data_parallel_rank=0,
-            decode_context_parallel_size=1,
-            use_ubatching=False,
-        ),
+        parallel_config=ParallelConfig(data_parallel_size=1, data_parallel_rank=0),
     )
 
     speculator = _TestSpeculator(vllm_config, torch.device("cpu"))

@@ -328,7 +328,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             )
 
         self._prepare_and_attn_fn = self._prepare_and_attn
-        if vllm_config.parallel_config.dcp_gather:
+        if vllm_config.parallel_config.generic_kvp_size > 1:
             # The KV cache must be gathered before the KV insertion.
             self._prepare_and_attn_fn = self._prepare_and_attn_eager
 

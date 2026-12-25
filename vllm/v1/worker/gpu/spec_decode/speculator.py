@@ -172,7 +172,7 @@ class DraftModelSpeculator(BaseSpeculator):
         assert vllm_config.speculative_config is not None
         parallel_config = vllm_config.parallel_config
         dcp = vllm_config.speculative_config.draft_decode_context_parallel_size
-        if dcp and dcp != parallel_config.decode_context_parallel_size:
+        if dcp and dcp != parallel_config.kv_cache_dcp_size:
             vllm_config = copy.copy(vllm_config)
             vllm_config.parallel_config = replace_config(
                 parallel_config, decode_context_parallel_size=dcp
@@ -220,7 +220,7 @@ class DraftModelSpeculator(BaseSpeculator):
         # DP configuration
         self.dp_size = vllm_config.parallel_config.data_parallel_size
         self.dp_rank = vllm_config.parallel_config.data_parallel_rank
-        self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        self.dcp_size = vllm_config.parallel_config.attention_dcp_size
         if vllm_config.parallel_config.use_ubatching:
             # A microbatched target forward builds only per-microbatch metadata.
             self.can_reuse_target_attn_metadata = False

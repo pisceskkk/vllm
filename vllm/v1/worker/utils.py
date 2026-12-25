@@ -311,6 +311,8 @@ class AttentionGroup:
             assert kv_cache_group is not None
             max_num_blocks = kv_cache_group.max_num_blocks_per_req(vllm_config)
             width = get_block_table_width(max_num_blocks, self.kv_cache_spec.block_size)
+            if kv_cache_group.dcp_sharded:
+                width *= vllm_config.parallel_config.generic_kvp_size
             if kernel_block_size is not None:
                 width *= self.kv_cache_spec.block_size // kernel_block_size
             if builder_cls.requires_block_table_width:

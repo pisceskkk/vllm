@@ -178,7 +178,7 @@ class KimiRoutedInputLinear(ReplicatedLinear):
             or config.lora_config is not None
             or parallel.use_ubatching
             or parallel.tensor_parallel_size != 8
-            or parallel.decode_context_parallel_size != 8
+            or parallel.attention_dcp_size != 8
             or self.input_size != 7168
             or self.output_size != 3584
         ):

@@ -501,7 +501,7 @@ class FlashMLASparseMetadataBuilder(
             )
         # The bf16 kernel returns the LSE for every token and pads the
         # DCP-gathered heads itself, so only fp8 caches are restricted.
-        if parallel_config.decode_context_parallel_size > 1 and self.use_fp8_kv_cache:
+        if parallel_config.attention_dcp_size > 1 and self.use_fp8_kv_cache:
             if not self.fp8_use_mixed_batch and not self.pcp_dcp_kv_gather:
                 raise NotImplementedError(
                     "DCP for FlashMLA sparse is only supported on the "
@@ -519,9 +519,7 @@ class FlashMLASparseMetadataBuilder(
                     else self.num_heads
                 )
             else:
-                gathered_num_heads = (
-                    self.num_heads * parallel_config.decode_context_parallel_size
-                )
+                gathered_num_heads = self.num_heads * parallel_config.attention_dcp_size
             if gathered_num_heads > FP8_SPARSE_DECODE_MAX_HEADS:
                 raise NotImplementedError(
                     "DCP for FlashMLA sparse gathers "
@@ -910,7 +908,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             parallel_config = vllm_config.parallel_config
             self.pcp_dcp_kv_gather = (
                 parallel_config.prefill_context_parallel_size > 1
-                and parallel_config.decode_context_parallel_size > 1
+                and parallel_config.attention_dcp_size > 1
             )
             self.fp8_use_mixed_batch = self._compute_fp8_mixed_batch(
                 num_heads, vllm_config, sliding_window
@@ -925,7 +923,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             if self.pcp_dcp_kv_gather:
                 # PCP+DCP upconverts this rank's KV shard, then all-gathers the
                 # shards into a workspace of the full prefill size.
-                shard_rows //= parallel_config.decode_context_parallel_size
+                shard_rows //= parallel_config.attention_dcp_size
             self.prefill_workspace_shape = (shard_rows, self.q_head_size)
             self.workspace_specs.append((self.prefill_workspace_shape, torch.bfloat16))
             if self.pcp_dcp_kv_gather:

@@ -2457,10 +2457,10 @@ def align_mla_chunked_context_workspace_size(
 ) -> int:
     parallel_config = vllm_config.parallel_config
     alignment = vllm_config.cache_config.block_size
-    if parallel_config.decode_context_parallel_size > 1:
+    if parallel_config.attention_dcp_size > 1:
         alignment = lcm(
             alignment,
-            parallel_config.decode_context_parallel_size
+            parallel_config.attention_dcp_size
             * parallel_config.cp_kv_cache_interleave_size,
         )
     return round_up(max(workspace_size, alignment), alignment)
@@ -2746,7 +2746,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
         if (
             speculative_config is None
             or getattr(speculative_config, "method", None) != "dspark"
-            or parallel_config.decode_context_parallel_size <= 1
+            or parallel_config.attention_dcp_size <= 1
             or not self.kv_cache_spec.dcp_sharded
         ):
             return
@@ -3860,7 +3860,7 @@ class MLACommonImpl(MLACommonBaseImpl[M], Generic[M]):
 
         parallel_config = get_current_vllm_config().parallel_config
         # Avoid requiring an initialized DCP group in tests.
-        self.dcp_world_size: int = parallel_config.decode_context_parallel_size
+        self.dcp_world_size: int = parallel_config.attention_dcp_size
 
     @abstractmethod
     def forward_mqa(

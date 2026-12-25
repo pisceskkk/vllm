@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from vllm.config import ParallelConfig
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
@@ -22,7 +23,7 @@ pytestmark = pytest.mark.skipif(
 def _config():
     """The parts of a VllmConfig the dense FA4 warmup reads."""
     return SimpleNamespace(
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=ParallelConfig(),
         model_config=SimpleNamespace(
             dtype=torch.bfloat16,
             max_model_len=8192,

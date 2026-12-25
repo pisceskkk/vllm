@@ -276,7 +276,7 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        self.dcp_size = vllm_config.parallel_config.attention_dcp_size
         self.token_to_req_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int32,

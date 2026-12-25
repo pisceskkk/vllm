@@ -17,6 +17,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.config import ParallelConfig
+
 rocm_aiter_mla = pytest.importorskip(
     "vllm.v1.attention.backends.mla.rocm_aiter_mla",
     reason="ROCm AITER MLA backend not available",
@@ -173,8 +175,10 @@ def _build(monkeypatch, gathered_heads, segmented_supported=True):
     )
     config = SimpleNamespace(
         speculative_config=SimpleNamespace(num_speculative_tokens=4),
-        parallel_config=SimpleNamespace(
-            decode_context_parallel_size=DCP, cp_kv_cache_interleave_size=1
+        parallel_config=ParallelConfig(
+            decode_context_parallel_size=DCP,
+            tensor_parallel_size=DCP,
+            distributed_executor_backend="mp",
         ),
         model_config=SimpleNamespace(max_model_len=16, dtype=torch.bfloat16),
         scheduler_config=SimpleNamespace(max_num_seqs=2),

@@ -55,7 +55,7 @@ class KvBalancedDecode:
         # NIXL P/D resolves the KV interleave after the model is built: read it per
         # call.
         self.parallel_config = config.parallel_config
-        dcp = config.parallel_config.decode_context_parallel_size
+        dcp = config.parallel_config.attention_dcp_size
         # Under DCP the query is gathered over the ranks' heads.
         self.heads = num_heads * dcp
         self.max_q = max_decode_query_len(config)

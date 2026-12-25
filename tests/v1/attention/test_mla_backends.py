@@ -23,7 +23,7 @@ from tests.v1.attention.utils import (
     try_get_attention_backend,
 )
 from vllm import _custom_ops as ops
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, ParallelConfig
 from vllm.config.vllm import VllmConfig, set_current_vllm_config
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor.layers.attention import mla_attention as mla_attention_module
@@ -1583,7 +1583,11 @@ def test_flashinfer_mla_dspark_dcp_supports_target_and_draft(monkeypatch):
     )
     vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(method="dspark"),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=2),
+        parallel_config=ParallelConfig(
+            decode_context_parallel_size=2,
+            tensor_parallel_size=2,
+            distributed_executor_backend="mp",
+        ),
         model_config=None,
     )
     monkeypatch.setattr(

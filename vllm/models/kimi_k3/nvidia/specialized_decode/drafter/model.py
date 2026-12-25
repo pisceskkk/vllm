@@ -198,7 +198,7 @@ def draft_shape(vllm_config: VllmConfig) -> dict | None:
     from vllm.distributed import get_tensor_model_parallel_world_size
 
     spec = vllm_config.speculative_config
-    if spec is None or vllm_config.parallel_config.decode_context_parallel_size > 1:
+    if spec is None or vllm_config.parallel_config.attention_dcp_size > 1:
         return None
     if not str(spec.kv_cache_dtype or "").startswith("fp8"):
         return None

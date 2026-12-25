@@ -114,8 +114,7 @@ class ErgoAttention(nn.Module):
             and not backend.forward_includes_kv_cache_update
             and self.attn.kv_cache_dtype
             in ("auto", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2")
-            and get_current_vllm_config().parallel_config.decode_context_parallel_size
-            == 1
+            and get_current_vllm_config().parallel_config.attention_dcp_size == 1
         )
         self.attn.kv_cache_update_bypass = self.fuse_kv_insert
         query_quant = self.attn.query_quant

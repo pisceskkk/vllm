@@ -863,7 +863,7 @@ def _pcp_dcp_shard_rows(vllm_config: VllmConfig) -> int:
     """Per-rank KV rows of a PCP+DCP prefill chunk; the all-gather of every
     rank's shard holds the chunk's whole context."""
     parallel_config = vllm_config.parallel_config
-    dcp_world_size = parallel_config.decode_context_parallel_size
+    dcp_world_size = parallel_config.attention_dcp_size
     interleave = parallel_config.cp_kv_cache_interleave_size
     rows = max(
         MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size(vllm_config),
@@ -1114,7 +1114,7 @@ class ROCMAiterMLASparseMetadataBuilder(
                 0
             )
         # DCP attention builds its own CSR indices: skip the paged ones.
-        dcp = self.vllm_config.parallel_config.decode_context_parallel_size > 1
+        dcp = self.vllm_config.parallel_config.attention_dcp_size > 1
         if not dcp and self._prev_indices_extent > new_indices_extent:
             self.paged_kv_indices[new_indices_extent : self._prev_indices_extent].fill_(
                 0

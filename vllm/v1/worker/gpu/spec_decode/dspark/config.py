@@ -242,7 +242,7 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
         ]
 
     def pcp_unsupported_reason(self, parallel_config: "ParallelConfig") -> str | None:
-        dcp_size = parallel_config.decode_context_parallel_size
+        dcp_size = parallel_config.attention_dcp_size
         pcp_size = parallel_config.prefill_context_parallel_size
         if (
             dcp_size not in (1, pcp_size)

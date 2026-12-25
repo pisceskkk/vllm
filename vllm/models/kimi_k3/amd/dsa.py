@@ -477,7 +477,7 @@ class KimiK3DSAIndexer(nn.Module):
         self.max_total_seq_len = v32_indexer.get_max_prefill_buffer_size(vllm_config)
         self.topk_indices_buffer = topk_indices_buffer
         self.dcp_scores = None
-        if vllm_config.parallel_config.decode_context_parallel_size > 1:
+        if vllm_config.parallel_config.attention_dcp_size > 1:
             assert topk_indices_buffer is not None
             spec = vllm_config.speculative_config
             rows = max(
