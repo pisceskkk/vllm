@@ -4139,9 +4139,12 @@ class VllmConfig:
         """
         block_size = self.cache_config.block_size
 
-        # Runs after adjust_dcp_kv_cache_interleave_size, so an auto-resolved NIXL
-        # interleave is already the local block size here.
-        if self.parallel_config.decode_context_parallel_size > 1:
+        # Gather validates each sharded group separately. Replicated groups
+        # can lower the global block size below the sharded page size.
+        if (
+            self.parallel_config.decode_context_parallel_size > 1
+            and not self.parallel_config.dcp_gather
+        ):
             assert (
                 self.parallel_config.cp_kv_cache_interleave_size <= block_size
                 and block_size % self.parallel_config.cp_kv_cache_interleave_size == 0

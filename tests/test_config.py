@@ -934,6 +934,8 @@ def test_dcp_gather_rejects_unverified_transfer_and_draft(dcp_v4):
 
 
 def test_dcp_gather_requires_whole_pages(dcp_v4):
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
     group = KVCacheGroup(
         kv_cache_specs={
             "layer.0": AttentionSpec(
@@ -944,14 +946,65 @@ def test_dcp_gather_requires_whole_pages(dcp_v4):
         block_size=16,
         dcp_sharded=True,
     )
+    replicated = KVCacheGroup(
+        kv_cache_specs={
+            "layer.1": AttentionSpec(
+                block_size=4,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.float16,
+                dcp_sharded=False,
+            )
+        },
+        manager_config=SlidingWindowManager.config(sliding_window=128),
+        block_size=4,
+        dcp_sharded=False,
+    )
+    groups = [group, replicated]
     pc = dcp_v4.parallel_config
     pc.dcp_gather = True
     pc.cp_kv_cache_interleave_size = 8
     with pytest.raises(ValueError, match="local KV page"):
-        dcp_v4.adjust_dcp_kv_cache_interleave_size([group])
+        dcp_v4.adjust_dcp_kv_cache_interleave_size(groups)
     pc.cp_kv_cache_interleave_size = 1
-    dcp_v4.adjust_dcp_kv_cache_interleave_size([group])
+    dcp_v4.adjust_dcp_kv_cache_interleave_size(groups)
+    dcp_v4.cache_config.block_size = replicated.block_size
+    dcp_v4.validate_block_size()
     assert pc.cp_kv_cache_interleave_size == 16
+
+
+def test_dcp_gather_pcp_mtp_uses_unsharded_attention(monkeypatch):
+    import vllm.platforms
+    from tests.config_utils import create_test_model_config
+    from vllm.config.dcp import _check_attention_backends
+    from vllm.platforms.cpu import CpuPlatform
+
+    model = create_test_model_config(
+        dict(
+            _TINY_MLA,
+            model_type="deepseek_v3",
+            architectures=["DeepseekV3ForCausalLM"],
+            num_nextn_predict_layers=1,
+            max_position_embeddings=2048,
+        )
+    )
+    config = _dcp_config(
+        model, prefill_context_parallel_size=2, cp_kv_cache_interleave_size=16
+    )
+    config.speculative_config = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=1,
+        target_model_config=model,
+        target_parallel_config=config.parallel_config,
+    )
+    monkeypatch.setattr(vllm.platforms, "current_platform", CpuPlatform())
+    config.attention_config = AttentionConfig(backend="CPU_MLA")
+    _check_attention_backends(config, use_dcp=False)
+    assert config.parallel_config.decode_context_parallel_size == 2
+
+    config.parallel_config.prefill_context_parallel_size = 1
+    with pytest.raises(ValueError, match="lacks MTP with page interleave"):
+        _check_attention_backends(config, use_dcp=True)
 
 
 _TINY_MLA = dict(
@@ -1294,6 +1347,7 @@ def test_kv_offloading_does_not_skip_dcp_interleave_validation():
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=2,
+            dcp_gather=False,
             cp_kv_cache_interleave_size=3,
         ),
         scheduler_config=SimpleNamespace(disable_chunked_mm_input=False),

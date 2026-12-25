@@ -329,15 +329,14 @@ def _check_attention_backends(config: VllmConfig, *, use_dcp: bool) -> None:
             use_sparse=sparse,
             num_heads=heads,
         )
-        impl = backend.get_impl_cls()
-        if (
-            spec
-            and (use_dcp or pc.prefill_context_parallel_size > 1)
-            and (pc.cp_kv_cache_interleave_size > 1 or not use_dcp)
-            and not impl.supports_mtp_with_cp_non_trivial_interleave_size
-        ):
-            raise ValueError(f"{backend.get_name()} lacks MTP with page interleave")
         if use_dcp:
+            impl = backend.get_impl_cls()
+            if (
+                spec
+                and pc.cp_kv_cache_interleave_size > 1
+                and not impl.supports_mtp_with_cp_non_trivial_interleave_size
+            ):
+                raise ValueError(f"{backend.get_name()} lacks MTP with page interleave")
             if not backend.supports_dcp() or not impl.can_return_lse_for_decode:
                 raise ValueError(f"{backend.get_name()} lacks DCP decode LSE")
             if backend.get_name() == "FLASHMLA_SPARSE":
