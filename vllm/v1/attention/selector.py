@@ -180,7 +180,7 @@ def get_attn_backend(
         use_kv_connector=use_kv_connector,
         use_pcp=use_pcp,
         use_adaptive_verification=use_adaptive_verification,
-        use_dcp=vllm_config.parallel_config.decode_context_parallel_size > 1,
+        use_dcp=vllm_config.parallel_config.attention_dcp_size > 1,
         use_rswa=(
             vllm_config.model_config is not None
             and vllm_config.model_config.rswa_window is not None

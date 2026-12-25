@@ -8,7 +8,7 @@ import torch
 
 from tests.v1.attention.utils import create_vllm_config
 from tests.v1.core.utils import new_kv_cache_group
-from vllm.config import SpeculativeConfig
+from vllm.config import ParallelConfig, SpeculativeConfig
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonMetadataBuilder,
 )
@@ -405,14 +405,16 @@ def test_indexer_warmup_normalizes_zero_compress_ratios():
                 compress_ratios=[0, 0, 4, 128, 0], index_kpool=32
             )
         ),
-        parallel_config=SimpleNamespace(
-            decode_context_parallel_size=1,
-            prefill_context_parallel_size=1,
-            cp_kv_cache_interleave_size=1,
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=4,
+            decode_context_parallel_size=4,
+            dcp_gather=True,
+            distributed_executor_backend="mp",
         ),
     )
 
     keys = BuildPrefillChunkMetadataKernel().get_warmup_keys(config)
+    assert {key.dcp_world for key in keys} == {1}
 
     assert {key.compress_ratio for key in keys} == {1, 4, 32, 128}
     assert {(key.query_slice_start, key.query_slice_stop) for key in keys} == {
@@ -439,10 +441,11 @@ def test_indexer_warmup_includes_pcp_normalized_dcp_key(
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(compress_ratios=[32], index_kpool=32)
         ),
-        parallel_config=SimpleNamespace(
+        parallel_config=ParallelConfig(
             decode_context_parallel_size=4,
             prefill_context_parallel_size=pcp,
-            cp_kv_cache_interleave_size=1,
+            tensor_parallel_size=4,
+            distributed_executor_backend="mp",
         ),
     )
 
@@ -465,13 +468,17 @@ def test_compressed_slot_mapping_warmup_includes_index_kpool():
     config = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=256),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_kpool=32)),
-        parallel_config=SimpleNamespace(
-            decode_context_parallel_size=1, cp_kv_cache_interleave_size=1
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=4,
+            decode_context_parallel_size=4,
+            dcp_gather=True,
+            distributed_executor_backend="mp",
         ),
     )
 
     keys = CompressedSlotMappingKernel().get_warmup_keys(config)
     assert {(key.compress_ratio, key.block_size) for key in keys} == {(32, 2)}
+    assert {key.dcp_world_size for key in keys} == {1}
 
 
 @requires_accelerator
@@ -557,19 +564,25 @@ def test_compressed_slot_mapping_dcp_uses_rank_local_state_positions():
         assert compressed.tolist() == expected.tolist()
 
 
-def test_index_conversion_warmup_uses_physical_block_stride():
-    config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=None),
-        cache_config=SimpleNamespace(block_size=64),
-        model_config=SimpleNamespace(
-            max_model_len=1024,
-            hf_text_config=SimpleNamespace(index_topk=2048),
-        ),
-        parallel_config=SimpleNamespace(
-            decode_context_parallel_size=1,
-            prefill_context_parallel_size=1,
-            cp_kv_cache_interleave_size=1,
-        ),
+# Triton represents the unsharded ten-column stride by 2, the generic integer.
+@pytest.mark.parametrize("gather, stride", [(False, 2), (True, 16)])
+def test_index_conversion_warmup_uses_physical_block_stride(
+    monkeypatch, gather, stride
+):
+    from tests.config_utils import create_test_vllm_config
+    from vllm.triton_utils import triton
+    from vllm.utils.math_utils import next_power_of_2
+
+    if not hasattr(triton, "next_power_of_2"):
+        monkeypatch.setattr(triton, "next_power_of_2", next_power_of_2, raising=False)
+    config = create_test_vllm_config(model_config_kwargs={"max_model_len": 513})
+    config.model_config.hf_text_config.index_topk = 2048
+    config.cache_config.block_size = 64
+    config.parallel_config = ParallelConfig(
+        tensor_parallel_size=4,
+        decode_context_parallel_size=4 if gather else 1,
+        dcp_gather=gather,
+        distributed_executor_backend="mp",
     )
 
     keys = ConvertReqIndexToGlobalIndexKernel().get_warmup_keys(
@@ -577,6 +590,7 @@ def test_index_conversion_warmup_uses_physical_block_stride():
         block_stride_rows=4096,
     )
     assert {key.block_stride_rows for key in keys} == {4096}
+    assert {key.block_table_stride for key in keys} == {stride}
 
 
 def test_zero_token_pcp_rank_participates_in_compressed_mapping_gather(monkeypatch):

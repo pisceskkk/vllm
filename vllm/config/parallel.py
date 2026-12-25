@@ -933,17 +933,28 @@ class ParallelConfig:
         return self.world_size * self.data_parallel_size
 
     @property
+    def kv_cache_dcp_size(self) -> int:
+        """Number of ranks storing each sharded KV block."""
+        return self.decode_context_parallel_size
+
+    @property
+    def attention_dcp_size(self) -> int:
+        """Number of ranks cooperating on attention for each query."""
+        return 1 if self.dcp_gather else self.kv_cache_dcp_size
+
+    @property
+    def generic_kvp_size(self) -> int:
+        """Number of pages gathered per sharded block, or one when disabled."""
+        return self.kv_cache_dcp_size if self.dcp_gather else 1
+
+    @property
     def pcp_shard_decode_requests(self) -> bool:
         """Whether PCP can shard decode requests across its ranks.
 
-        PCP-only execution replicates the KV cache, so each decode request can
-        have a single PCP owner. DCP shards the KV cache and therefore requires
-        every decode request to run on every participating DCP rank.
+        With replicated or gathered KV, each request can have one PCP owner.
+        Native DCP requires every participating rank to run each request.
         """
-        return (
-            self.prefill_context_parallel_size > 1
-            and self.decode_context_parallel_size == 1
-        )
+        return self.prefill_context_parallel_size > 1 and self.attention_dcp_size == 1
 
     @property
     def use_ubatching(self) -> bool:

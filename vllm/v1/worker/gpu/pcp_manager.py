@@ -209,7 +209,7 @@ class PCPManager:
             raise NotImplementedError(reason)
         cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
         is_sparse_mla = hasattr(model_config.hf_text_config, "index_topk")
-        if parallel_config.decode_context_parallel_size > 1 and not is_sparse_mla:
+        if parallel_config.attention_dcp_size > 1 and not is_sparse_mla:
             # Dense MLA prefill sizes its DCP KV gather from each rank's own
             # chunk rows, so the ranks' collectives diverge (#53573).
             raise NotImplementedError("MRV2 PCP + DCP supports sparse MLA models only.")
@@ -222,7 +222,7 @@ class PCPManager:
                 "Use FULL_DECODE_ONLY, FULL_AND_PIECEWISE, PIECEWISE, or NONE."
             )
         if (
-            parallel_config.decode_context_parallel_size > 1
+            parallel_config.attention_dcp_size > 1
             and parallel_config.dcp_comm_backend != "ag_rs"
         ):
             raise NotImplementedError(
@@ -937,7 +937,7 @@ def maybe_build_pcp_manager(
     cls.validate_config(vllm_config, supports_mm_inputs)
 
     pcp_rank = get_pcp_group().rank_in_group
-    dcp_size = parallel_config.decode_context_parallel_size
+    dcp_size = parallel_config.attention_dcp_size
     dcp_rank = get_dcp_group().rank_in_group if dcp_size > 1 else 0
 
     return cls(

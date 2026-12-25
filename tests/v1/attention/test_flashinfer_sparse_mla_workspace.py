@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from vllm.config import ParallelConfig
 from vllm.v1.attention.backends.mla import flashinfer_mla_sparse as fi
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
     _DEFAULT_WORKSPACE_BUFFER_SIZE,
@@ -82,9 +83,11 @@ def test_dcp_size_is_capped_at_one_launch():
 
 def test_combined_pcp_dcp_rejects_flashinfer_sparse():
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
+        parallel_config=ParallelConfig(
             prefill_context_parallel_size=4,
             decode_context_parallel_size=4,
+            tensor_parallel_size=4,
+            distributed_executor_backend="mp",
         ),
         model_config=None,
     )
@@ -110,9 +113,11 @@ def test_single_context_parallel_mode_allows_flashinfer_sparse(
     pcp_size: int, dcp_size: int
 ):
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
+        parallel_config=ParallelConfig(
             prefill_context_parallel_size=pcp_size,
             decode_context_parallel_size=dcp_size,
+            tensor_parallel_size=dcp_size,
+            distributed_executor_backend="mp",
         ),
         model_config=None,
     )

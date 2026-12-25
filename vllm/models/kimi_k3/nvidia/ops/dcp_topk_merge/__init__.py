@@ -51,7 +51,7 @@ def dcp_topk_merge_local_topk(vllm_config: Any, topk: int) -> int:
     other than auto / deep_select, not SM100, no CuTe DSL / DeepSelect, or
     local token indices that do not fit `LOCAL_INDEX_BITS`)."""
     parallel_config = vllm_config.parallel_config
-    world_size = parallel_config.decode_context_parallel_size
+    world_size = parallel_config.attention_dcp_size
     max_local_len = -(-vllm_config.model_config.max_model_len // world_size)
     if (
         world_size <= 1
@@ -160,7 +160,7 @@ def _init_rescue(vllm_config: Any, topk: int, local_topk: int) -> int:
     _MERGE_MAX_ROWS[(topk, local_topk)] = max_rows
     if vllm_config.kernel_config.enable_jit_warmup:
         register_dcp_topk_merge_warmup(
-            topk, local_topk, parallel_config.decode_context_parallel_size
+            topk, local_topk, parallel_config.attention_dcp_size
         )
     logger.info_once(
         "DSA DCP top-k merge: exact one-round merge of each rank's local "

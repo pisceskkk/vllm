@@ -143,7 +143,7 @@ class CompressedSlotMappingKernel(
                     dict(
                         compress_ratio=ratio,
                         block_size=vllm_config.cache_config.block_size // ratio,
-                        dcp_world_size=parallel_config.decode_context_parallel_size,
+                        dcp_world_size=parallel_config.attention_dcp_size,
                         cp_interleave=parallel_config.cp_kv_cache_interleave_size,
                     )
                     for ratio in compress_ratios

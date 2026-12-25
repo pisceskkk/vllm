@@ -677,7 +677,7 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
                 )
 
         if (
-            self.vllm_config.parallel_config.decode_context_parallel_size > 1
+            self.vllm_config.parallel_config.attention_dcp_size > 1
             and not supports_dcp_with_varlen
         ):
             # Non-attention specs default to dcp_sharded=False, hence the type check.
@@ -845,7 +845,7 @@ class AttentionImplBase(ABC, Generic[T]):
         # Replicated drafts run at DCP=1 inside a DCP target's process group.
         config = get_current_vllm_config_or_none()
         self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
-            config is None or config.parallel_config.decode_context_parallel_size > 1
+            config is None or config.parallel_config.attention_dcp_size > 1
         )
         try:
             from vllm.distributed.parallel_state import get_pcp_group

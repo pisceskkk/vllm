@@ -315,15 +315,19 @@ class ConvertReqIndexToGlobalIndexKernel(
         block_stride_rows: int,
     ) -> list[CompileKey]:
         block_size = vllm_config.cache_config.block_size
-        dcp_size = vllm_config.parallel_config.decode_context_parallel_size
-        dcp_interleave = vllm_config.parallel_config.cp_kv_cache_interleave_size
+        parallel_config = vllm_config.parallel_config
+        dcp_size = parallel_config.attention_dcp_size
+        dcp_interleave = parallel_config.cp_kv_cache_interleave_size
         dcp_rank = get_dcp_group().rank_in_group if dcp_size > 1 else 0
         num_topk_tokens = vllm_config.model_config.hf_text_config.index_topk
         max_num_blocks = cdiv(
             vllm_config.model_config.max_model_len,
-            block_size * dcp_size,
+            block_size * parallel_config.kv_cache_dcp_size,
         )
-        max_num_blocks_per_req = get_block_table_width(max_num_blocks, block_size)
+        max_num_blocks_per_req = (
+            get_block_table_width(max_num_blocks, block_size)
+            * parallel_config.generic_kvp_size
+        )
         hisparse_combos: list[dict[str, Any]] = []
         if vllm_config.attention_config.hisparse_config is not None:
             hisparse_combos.extend(
@@ -339,10 +343,7 @@ class ConvertReqIndexToGlobalIndexKernel(
                 for count_valid in (False, True)
             )
         pcp_dcp_combos = []
-        if (
-            vllm_config.parallel_config.prefill_context_parallel_size > 1
-            and dcp_size > 1
-        ):
+        if parallel_config.prefill_context_parallel_size > 1 and dcp_size > 1:
             # PCP + DCP attends prefill rows over a DCP-gathered workspace.
             pcp_dcp_combos.append(
                 dict(

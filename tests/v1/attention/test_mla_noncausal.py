@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.config import ParallelConfig
 from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonMetadata,
     MLACommonMetadataBuilder,
@@ -110,10 +111,10 @@ def _dspark_dcp_vllm_config(
             num_speculative_tokens=num_speculative_tokens,
             max_num_new_slots_for_drafting=0,
         ),
-        parallel_config=SimpleNamespace(
+        parallel_config=ParallelConfig(
             decode_context_parallel_size=2,
-            prefill_context_parallel_size=1,
-            cp_kv_cache_interleave_size=1,
+            tensor_parallel_size=2,
+            distributed_executor_backend="mp",
         ),
         compilation_config=SimpleNamespace(
             static_forward_context=static_forward_context

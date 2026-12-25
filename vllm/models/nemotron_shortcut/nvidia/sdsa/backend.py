@@ -201,8 +201,7 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
         # p // (I W) * I + p % I.
         parallel_config = vllm_config.parallel_config
         self.dcp_world, self.dcp_rank = get_dcp_world_size_and_rank(
-            parallel_config.decode_context_parallel_size > 1
-            and kv_cache_spec.dcp_sharded
+            parallel_config.attention_dcp_size > 1 and kv_cache_spec.dcp_sharded
         )
         self.dcp_interleave = parallel_config.cp_kv_cache_interleave_size
         self.tokens = torch.arange(tokens, device=device)

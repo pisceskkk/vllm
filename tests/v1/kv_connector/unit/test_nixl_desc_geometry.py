@@ -26,12 +26,13 @@ import numpy as np
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from tests.v1.kv_connector.unit.utils import (
     KVCacheGroupSpec,
     make_kv_cache_group_from_specs,
     remote_stage,
 )
-from vllm.config import ParallelConfig, set_current_vllm_config
+from vllm.config import KVTransferConfig, ParallelConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     KVOutputAggregator,
     serialize_layer_meta_tensors,
@@ -87,6 +88,7 @@ from .utils import (
     create_vllm_config,
     expand_strided_descs,
     gdn_spec,
+    make_kv_cache_config,
     make_kv_cache_group,
     pair_groups,
     pair_locals,
@@ -172,6 +174,39 @@ class _RecordingNixl:
 
     def remove_remote_agent(self, agent):
         pass
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("gather", [False, True])
+def test_nixl_keeps_pcp_storage_rank_for_transfer(gather):
+    config = create_test_vllm_config()
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_producer"
+    )
+    config.cache_config.kv_cache_layout = "LBNHC"
+    config.parallel_config = ParallelConfig(
+        prefill_context_parallel_size=4,
+        decode_context_parallel_size=4,
+        dcp_gather=gather,
+        distributed_executor_backend="mp",
+    )
+    with (
+        patch.object(bw, "NixlWrapper", _RecordingNixl),
+        patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
+        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(
+            bw, "get_pcp_group", return_value=SimpleNamespace(rank_in_group=3)
+        ),
+        patch.object(
+            bw, "get_current_attn_backends", return_value=[TritonAttentionBackend]
+        ),
+    ):
+        worker = NixlPullConnectorWorker(config, "producer", make_kv_cache_config(16))
+    try:
+        assert (worker.dcp_size, worker.dcp_rank) == (4, 3)
+        assert (worker.transfer_tp_size, worker.transfer_tp_rank) == (4, 3)
+    finally:
+        worker.shutdown()
 
 
 def _make_packed_mla_view_worker(

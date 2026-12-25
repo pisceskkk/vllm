@@ -18,6 +18,7 @@ import pytest
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.config import ParallelConfig
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_prims_ts_sparse_mla
 
@@ -442,8 +443,10 @@ def test_select_kernel():
             hf_text_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(
-            use_ubatching=False, decode_context_parallel_size=8
+        parallel_config=ParallelConfig(
+            decode_context_parallel_size=8,
+            tensor_parallel_size=8,
+            distributed_executor_backend="mp",
         ),
         kernel_config=SimpleNamespace(flashinfer_sparse_mla_kernel="auto"),
     )
@@ -451,9 +454,9 @@ def test_select_kernel():
     assert fims.use_prims_ts(config, "fp8")
     assert fims.use_prims_ts(config, "nvfp4_ds_mla")
     assert not fims.use_prims_ts(config, "auto")
-    config.parallel_config.use_ubatching = True
+    config.parallel_config.enable_dbo = True
     assert not fims.use_prims_ts(config, "fp8")
-    config.parallel_config.use_ubatching = False
+    config.parallel_config.enable_dbo = False
     # auto without DCP: trtllm-gen for fp8; nvfp4 still needs prims_ts.
     config.parallel_config.decode_context_parallel_size = 1
     assert not fims.use_prims_ts(config, "fp8")
@@ -469,10 +472,10 @@ def test_select_kernel():
     assert fims.use_prims_ts(config, "fp8_e4m3")
     with pytest.raises(ValueError, match="kv-cache dtype"):
         fims.use_prims_ts(config, "auto")
-    config.parallel_config.use_ubatching = True
+    config.parallel_config.enable_dbo = True
     with pytest.raises(ValueError, match="micro-batching"):
         fims.use_prims_ts(config, "nvfp4_ds_mla")
-    config.parallel_config.use_ubatching = False
+    config.parallel_config.enable_dbo = False
     config.model_config.hf_text_config.qk_rope_head_dim = 0
     with pytest.raises(ValueError, match="qk_rope_head_dim"):
         fims.use_prims_ts(config, "nvfp4_ds_mla")

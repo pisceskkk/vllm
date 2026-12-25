@@ -837,12 +837,12 @@ class SparseAttnIndexerKpool(CustomOp):
         self._parallel_config = _parallel
         self.dcp_world_size = 1
         self.dcp_rank = 0
-        if _parallel is not None and _parallel.decode_context_parallel_size > 1:
+        if _parallel is not None and _parallel.attention_dcp_size > 1:
             if _parallel.prefill_context_parallel_size > 1:
                 raise NotImplementedError(
                     "SparseAttnIndexerKpool does not support PCP+DCP."
                 )
-            self.dcp_world_size = _parallel.decode_context_parallel_size
+            self.dcp_world_size = _parallel.attention_dcp_size
             self.dcp_rank = get_dcp_group().rank_in_group
             if current_platform.is_cuda() and has_cutedsl():
                 from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (  # noqa: E501

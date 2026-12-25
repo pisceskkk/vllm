@@ -278,7 +278,7 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
             get_mla_dims,
         )
 
-        dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+        dcp_world_size = vllm_config.parallel_config.attention_dcp_size
         max_tokens = min(
             16,
             vllm_config.scheduler_config.max_num_batched_tokens,

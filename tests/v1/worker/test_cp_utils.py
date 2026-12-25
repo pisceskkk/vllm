@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, ParallelConfig
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.attention.ops.dcp import (
     should_skip_dcp_context_attention,
@@ -15,22 +15,26 @@ from vllm.v1.attention.ops.dcp import (
 )
 
 
-def test_cp_checks_allow_a_replicated_draft_backend_without_dcp(monkeypatch):
+@pytest.mark.parametrize("gather", [False, True])
+def test_cp_checks_require_mtp_interleave_only_for_dcp_attention(monkeypatch, gather):
     from vllm.v1.worker.gpu import cp_utils
 
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=1,
+        parallel_config=ParallelConfig(
             decode_context_parallel_size=4,
+            prefill_context_parallel_size=4 if gather else 1,
+            dcp_gather=gather,
             cp_kv_cache_interleave_size=16,
+            tensor_parallel_size=4,
+            distributed_executor_backend="mp",
         ),
         speculative_config=object(),
     )
     target = SimpleNamespace(
         impl=SimpleNamespace(
-            dcp_world_size=4,
-            supports_mtp_with_cp_non_trivial_interleave_size=True,
-            need_to_return_lse_for_decode=True,
+            dcp_world_size=config.parallel_config.attention_dcp_size,
+            supports_mtp_with_cp_non_trivial_interleave_size=not gather,
+            need_to_return_lse_for_decode=not gather,
         )
     )
     draft = SimpleNamespace(
@@ -43,8 +47,11 @@ def test_cp_checks_allow_a_replicated_draft_backend_without_dcp(monkeypatch):
     layers = {"target": target, "draft": draft}
     monkeypatch.setattr(cp_utils, "get_layers_from_vllm_config", lambda *args: layers)
     cp_utils.check_attention_cp_compatibility(config, target_layer_names={"target"})
-    with pytest.raises(AssertionError, match="MTP with cp_kv_cache_interleave_size"):
-        cp_utils.check_attention_cp_compatibility(config)
+    if not gather:
+        with pytest.raises(
+            AssertionError, match="MTP with cp_kv_cache_interleave_size"
+        ):
+            cp_utils.check_attention_cp_compatibility(config)
 
 
 @pytest.mark.parametrize(
@@ -73,10 +80,11 @@ def test_sparse_mla_pcp_cudagraph_check(
     if supported is not None:
         layer.supports_sparse_pcp_cudagraph = supported
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
+        parallel_config=ParallelConfig(
             prefill_context_parallel_size=2,
             decode_context_parallel_size=dcp_size,
-            cp_kv_cache_interleave_size=1,
+            tensor_parallel_size=dcp_size,
+            distributed_executor_backend="mp",
         ),
         speculative_config=None,
         compilation_config=SimpleNamespace(cudagraph_mode=cudagraph_mode),

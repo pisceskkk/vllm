@@ -415,7 +415,7 @@ class XpuAttentionImpl(AttentionImpl):
         vllm_config = get_current_vllm_config_or_none()
         dcp_a2a = (
             vllm_config is not None
-            and vllm_config.parallel_config.decode_context_parallel_size > 1
+            and vllm_config.parallel_config.attention_dcp_size > 1
             and vllm_config.parallel_config.dcp_comm_backend == "a2a"
         )
         self.dcp_combine = dcp_a2a_lse_reduce if dcp_a2a else cp_lse_ag_out_rs

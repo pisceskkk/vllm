@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from tests.v1.core.utils import new_kv_cache_group
+from vllm.config import ParallelConfig
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.worker.gpu import warmup
@@ -55,7 +56,7 @@ def test_mixed_warmup_disables_watermarking():
         vllm_config=SimpleNamespace(
             num_lookahead_tokens=0,
             num_scheduled_spec_tokens=0,
-            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+            parallel_config=ParallelConfig(),
         ),
         max_model_len=128,
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),
@@ -84,7 +85,10 @@ def test_mixed_warmup_disables_watermarking():
     )
 
 
-def test_mixed_warmup_reserves_drafting_slots():
+@pytest.mark.parametrize(
+    "dcp_size,gather,blocks", [(1, False, 2), (4, False, 1), (4, True, 1)]
+)
+def test_mixed_warmup_reserves_drafting_slots(dcp_size, gather, blocks):
     outputs: list[SchedulerOutput] = []
     runner = SimpleNamespace(
         is_pooling_model=False,
@@ -97,7 +101,12 @@ def test_mixed_warmup_reserves_drafting_slots():
         vllm_config=SimpleNamespace(
             num_lookahead_tokens=0,
             num_scheduled_spec_tokens=0,
-            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+            parallel_config=ParallelConfig(
+                tensor_parallel_size=4,
+                decode_context_parallel_size=dcp_size,
+                dcp_gather=gather,
+                distributed_executor_backend="mp",
+            ),
         ),
         max_model_len=128,
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),
@@ -115,6 +124,7 @@ def test_mixed_warmup_reserves_drafting_slots():
     )
 
     assert outputs[1].total_num_scheduled_tokens == runner.max_num_tokens - 2
+    assert len(outputs[1].scheduled_new_reqs[0].block_ids[0]) == blocks
 
 
 def test_mixed_warmup_skips_when_drafting_slots_exhaust_budget():

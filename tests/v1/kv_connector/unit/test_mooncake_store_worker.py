@@ -40,6 +40,7 @@ from tests.v1.kv_connector.unit.utils import (
     create_vllm_config,
     gdn_spec,
 )
+from vllm.config import ParallelConfig
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -460,6 +461,8 @@ def _make_vllm_config(
     extra_config: dict[str, object] | None = None,
     rank: int = 0,
     decode_context_parallel_size: int = 1,
+    prefill_context_parallel_size: int = 1,
+    dcp_gather: bool = False,
     kv_role: str = "kv_both",
     pipeline_parallel_size: int = 1,
     tensor_parallel_size: int = 1,
@@ -476,14 +479,14 @@ def _make_vllm_config(
     cache_config.get_resolved_kv_cache_layout = lambda: kv_cache_layout
     return SimpleNamespace(
         model_config=_FakeModelConfig(),
-        parallel_config=SimpleNamespace(
+        parallel_config=ParallelConfig(
             pipeline_parallel_size=pipeline_parallel_size,
             tensor_parallel_size=tensor_parallel_size,
             rank=rank,
-            data_parallel_index=0,
             decode_context_parallel_size=decode_context_parallel_size,
-            prefill_context_parallel_size=1,
-            cp_kv_cache_interleave_size=1,
+            prefill_context_parallel_size=prefill_context_parallel_size,
+            dcp_gather=dcp_gather,
+            distributed_executor_backend="mp",
         ),
         kv_transfer_config=_FakeKVTransferConfig(
             kv_role=kv_role, extra_config=extra_config
@@ -4034,7 +4037,10 @@ def test_requester_worker_init_builds_replicate_config_for_preferred_segment(
     assert w.store_replicate_config.preferred_segment == "10.0.0.7:50053"
 
 
-def test_worker_scales_uniform_attention_group_under_dcp(tmp_path, monkeypatch):
+@pytest.mark.parametrize("gather,expected_rank", [(False, 0), (True, 1)])
+def test_worker_scales_uniform_attention_group_under_dcp(
+    tmp_path, monkeypatch, gather, expected_rank
+):
     from vllm.v1.kv_cache_interface import (
         KVCacheConfig,
     )
@@ -4042,7 +4048,14 @@ def test_worker_scales_uniform_attention_group_under_dcp(tmp_path, monkeypatch):
     store = MagicMock()
     store.setup.return_value = 0
     _install_fake_mooncake(monkeypatch, store)
-    _patch_worker_runtime(monkeypatch, tp_size=4, dcp_size=4)
+    # TP rank 1 on PCP rank 0 is first in its native group, second in gather.
+    _patch_worker_runtime(monkeypatch, tp_rank=1, tp_size=2, pcp_size=4)
+    if not gather:
+        monkeypatch.setattr(
+            worker,
+            "get_dcp_group",
+            lambda: SimpleNamespace(world_size=4, rank_in_group=0),
+        )
     monkeypatch.setenv(
         "MOONCAKE_CONFIG_PATH",
         _write_mooncake_config(
@@ -4070,10 +4083,17 @@ def test_worker_scales_uniform_attention_group_under_dcp(tmp_path, monkeypatch):
     )
 
     w = worker.MooncakeStoreWorker(
-        _make_vllm_config(decode_context_parallel_size=4),
+        _make_vllm_config(
+            rank=1,
+            tensor_parallel_size=2,
+            prefill_context_parallel_size=4,
+            decode_context_parallel_size=4,
+            dcp_gather=gather,
+        ),
         as_single_stage(kv_cache_config),
     )
 
+    assert (w.dcp_size, w.dcp_rank) == (4, expected_rank)
     assert w._kv_cache_groups[0].block_size == 64
     assert w.coord.attention_groups[0].block_size == 64
     assert w.token_dbs[0].chunk_size == 64
@@ -4117,7 +4137,11 @@ def test_worker_put_striding_covers_every_rank_get_namespace(
             monkeypatch, tp_rank=tp_rank, tp_size=tp_size, dcp_size=dcp_size
         )
         w = worker.MooncakeStoreWorker(
-            _make_vllm_config(rank=tp_rank, decode_context_parallel_size=dcp_size),
+            _make_vllm_config(
+                rank=tp_rank,
+                tensor_parallel_size=tp_size,
+                decode_context_parallel_size=dcp_size,
+            ),
             _make_kv_cache_config(),
         )
         db = w.token_dbs[0]
@@ -4998,6 +5022,7 @@ def _make_bare_worker(
     worker._kv_cache_groups = [group]
     worker.pcp_size = 1
     worker.dcp_size = 1
+    worker.generic_kvp = False
     worker.hash_block_size = block_size
     worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
         worker._kv_cache_groups,
@@ -5051,8 +5076,10 @@ def test_mooncake_lookup_reuses_resolved_hash_checkpoint(
             enable_prefix_caching=True,
             prefix_match_unit=prefix_match_unit,
         ),
-        parallel_config=SimpleNamespace(
-            decode_context_parallel_size=dcp_world_size, world_size=dcp_world_size
+        parallel_config=ParallelConfig(
+            decode_context_parallel_size=dcp_world_size,
+            tensor_parallel_size=dcp_world_size,
+            distributed_executor_backend="mp",
         ),
     )
     with patch(
@@ -5123,7 +5150,7 @@ def test_scheduler_follows_core_hit_alignment(alignment, expected):
         cache_config=SimpleNamespace(
             block_size=32, enable_prefix_caching=True, prefix_match_unit=8
         ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1, world_size=1),
+        parallel_config=ParallelConfig(),
     )
     with patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
@@ -7071,6 +7098,7 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
         window=512,
         layout="LBNHC",
         interleave=1,
+        gather=False,
         store_options=None,
         register=False,
         window_sharded=False,
@@ -7130,14 +7158,6 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
             ),
             cache_config=cache_config,
             device_config=DeviceConfig("cpu"),
-            parallel_config=ParallelConfig(
-                tensor_parallel_size=tp,
-                prefill_context_parallel_size=pcp,
-                decode_context_parallel_size=dcp,
-                cp_kv_cache_interleave_size=interleave,
-                rank=rank,
-                distributed_executor_backend="mp",
-            ),
             kv_transfer_config=KVTransferConfig(
                 kv_connector="MooncakeStoreConnector",
                 kv_role="kv_both",
@@ -7146,6 +7166,16 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
                     **(store_options or {}),
                 },
             ),
+        )
+        # Exercise the connector topology independently of CPU runner support.
+        config.parallel_config = ParallelConfig(
+            tensor_parallel_size=tp,
+            prefill_context_parallel_size=pcp,
+            decode_context_parallel_size=dcp,
+            dcp_gather=gather,
+            cp_kv_cache_interleave_size=interleave,
+            rank=rank,
+            distributed_executor_backend="mp",
         )
         full = MLAAttentionSpec(
             block_size=128, num_kv_heads=1, head_size=36, dtype=torch.uint8
@@ -7203,6 +7233,28 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
         if item.lookup_server is not None:
             item.lookup_server.close()
             item.lookup_server.ctx.term()
+
+
+def test_gather_mla_put_striping_covers_every_shard(mla_store_worker_factory):
+    writers = Counter()
+    for rank in range(8):
+        w = mla_store_worker_factory(2, 4, 4, rank, gather=True, register=True)
+        stride, phase = w.kv_send_thread._put_stride_and_phase(0)
+        assert stride == 2
+        writers[w.token_dbs[0].metadata.dcp_rank, phase] += 1
+    assert writers == Counter(
+        (shard, phase) for shard in range(4) for phase in range(2)
+    )
+
+
+def test_gather_mla_keys_match_native_page_interleave(mla_store_worker_factory):
+    def key(**kwargs):
+        w = mla_store_worker_factory(2, 4, 4, 0, **kwargs)
+        return w.token_dbs[0].store_layout.key_for(0, BlockHash(b"h" * 32))
+
+    gathered = key(gather=True)
+    assert gathered != key(interleave=1)
+    assert gathered == key(interleave=128)
 
 
 @pytest.mark.parametrize("dcp", [4, 8])

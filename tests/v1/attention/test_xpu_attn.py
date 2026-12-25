@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
+from vllm.config import ParallelConfig
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends import xpu_attn
 from vllm.v1.kv_cache_interface import AttentionSpec
@@ -84,9 +85,7 @@ def run_split(monkeypatch, query_lens, seq_lens, num_speculative_tokens=None):
     )
     vllm_config = SimpleNamespace(
         speculative_config=speculative_config,
-        parallel_config=SimpleNamespace(
-            decode_context_parallel_size=1, cp_kv_cache_interleave_size=1
-        ),
+        parallel_config=ParallelConfig(),
         scheduler_config=SimpleNamespace(max_num_seqs=64),
     )
     spec = AttentionSpec(

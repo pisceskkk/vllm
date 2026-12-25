@@ -233,7 +233,7 @@ class KimiK3DSAIndexer(nn.Module):
         # each rank's local top-K into the global top-K only when these are
         # passed through (sparse_attn_indexer.py:_merge_dcp_topk_global).
         self._parallel_config = vllm_config.parallel_config
-        self.dcp_world_size = self._parallel_config.decode_context_parallel_size
+        self.dcp_world_size = self._parallel_config.attention_dcp_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
         self._cp_kv_cache_interleave_size: int | None = None
         # The specialized decode merges each rank's packed local top-N in one
@@ -594,7 +594,7 @@ class KimiK3DSAAttention(nn.Module):
             # allgather_k mode prefill rows are padded to ceil(P/W) per rank,
             # so the all-gathered output takes num_decode_tokens +
             # W*ceil(P/W) rows, at most W-1 more than num_actual_tokens.
-            dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+            dcp_world_size = vllm_config.parallel_config.attention_dcp_size
             dcp_kg_slack = dcp_world_size - 1 if dcp_world_size > 1 else 0
             topk_indices_buffer = torch.empty(
                 (

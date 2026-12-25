@@ -348,7 +348,7 @@ class SdsaAttention(nn.Module):
         # decode row over its keys, a W-th of each request's, within the same
         # budget (select_dcp takes the rows a panel of whole groups at a time).
         self.dcp_world, _ = get_dcp_world_size_and_rank(
-            vllm_config.parallel_config.decode_context_parallel_size > 1
+            vllm_config.parallel_config.attention_dcp_size > 1
         )
         if self.dcp_world > 1:
             from vllm.v1.attention.ops.dcp import get_dcp_workspace_max_num_tokens

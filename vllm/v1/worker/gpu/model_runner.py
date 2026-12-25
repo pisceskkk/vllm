@@ -146,7 +146,6 @@ from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
 from vllm.v1.worker.gpu.generic_kvp import (
     GenericKVP,
-    get_generic_kvp_size,
     maybe_build_generic_kvp,
 )
 from vllm.v1.worker.gpu.host_pinned_kv import alloc_registered_host_tensor
@@ -301,7 +300,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.check_ep_fault = get_ep_all2all_manager().support_fault_tolerance
 
         # Decode context parallelism.
-        self.dcp_size = self.parallel_config.decode_context_parallel_size
+        self.dcp_size = self.parallel_config.attention_dcp_size
         self.use_dcp = self.dcp_size > 1
         self.dcp_rank = get_dcp_group().rank_in_group if self.use_dcp else 0
         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
@@ -736,11 +735,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def get_kv_cache_layer_configs(self):
         warn_if_kv_cache_dtype_recipe_unused(self.vllm_config)
         configs = get_kv_cache_layer_configs(self.vllm_config)
-        # A draft running at DCP=1 under a DCP target keeps a replicated cache.
         if (
             isinstance(self.speculator, DraftModelSpeculator)
-            and self.speculator.dcp_size == 1
-            and self.dcp_size > 1
+            and self.speculator.vllm_config.parallel_config.kv_cache_dcp_size == 1
+            and self.parallel_config.kv_cache_dcp_size > 1
         ):
             for name in self.speculator.draft_attn_layer_names & configs.keys():
                 config = configs[name]
@@ -789,14 +787,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             g.block_table_width(self.vllm_config, block_table_max_model_len)
             for g in kv_cache_groups
         ]
-        kvp_size = get_generic_kvp_size()
-        if kvp_size > 1:
-            # The width counts kernel blocks (worker DCP is 1); BlockTables
-            # expands each scheduler block into kvp_size of them.
-            max_num_blocks_per_group = [
-                cdiv(w, kvp_size) if g.dcp_sharded else w
-                for w, g in zip(max_num_blocks_per_group, kv_cache_groups)
-            ]
+        kvp_size = self.parallel_config.generic_kvp_size
 
         target_attn_layer_names = None
         if isinstance(self.speculator, DraftModelSpeculator):

@@ -668,9 +668,7 @@ class DCPGroupColumnParallelLinear(ColumnParallelLinear):
     """
 
     def __init__(self, *args, **kwargs):
-        dcp_world_size = (
-            get_current_vllm_config().parallel_config.decode_context_parallel_size
-        )
+        dcp_world_size = get_current_vllm_config().parallel_config.attention_dcp_size
         rank = get_tensor_model_parallel_rank()
         world_size = get_tensor_model_parallel_world_size()
         self.group_size = max(dcp_world_size, 1)

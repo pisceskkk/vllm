@@ -221,7 +221,7 @@ class DeepseekV32Attention(MLAAttention):
             # gather their MLA context, so shared-top-k models keep the DCP path.
             shardq_eligible=not is_mtp_layer
             and (
-                vllm_config.parallel_config.decode_context_parallel_size == 1
+                vllm_config.parallel_config.attention_dcp_size == 1
                 or not skip_topk_layers
             ),
         )
@@ -236,7 +236,7 @@ class DeepseekV32Attention(MLAAttention):
             and vllm_config.attention_config.sparse_mla_shard_q_mode == "fuse_sp"
             and self.sequence_parallel_moe
             and parallel_config.pipeline_parallel_size == 1
-            and parallel_config.decode_context_parallel_size == 1
+            and parallel_config.attention_dcp_size == 1
             and vllm_config.attention_config.hisparse_config is None
         )
         self.num_query_heads = num_heads if self.use_sp_shardq else num_local_heads
@@ -245,7 +245,7 @@ class DeepseekV32Attention(MLAAttention):
         self.qk_head_dim = qk_head_dim
         self.indexer = indexer
         self.topk_indices_buffer = topk_indices_buffer
-        self.dcp_gather = vllm_config.parallel_config.dcp_gather
+        self.dcp_gather = vllm_config.parallel_config.generic_kvp_size > 1
 
         self.skip_topk = False
         enable_short_prefill_scoring_skip = (
@@ -606,9 +606,7 @@ class DeepseekV32Attention(MLAAttention):
                     if self.dcp_manager is not None
                     else 0
                 ),
-                dcp_world_size=(
-                    self._vllm_config.parallel_config.decode_context_parallel_size
-                ),
+                dcp_world_size=self._vllm_config.parallel_config.attention_dcp_size,
                 cp_kv_cache_interleave_size=(
                     self._vllm_config.parallel_config.cp_kv_cache_interleave_size
                 ),

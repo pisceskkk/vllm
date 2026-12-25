@@ -32,11 +32,10 @@ def _copy_to_cpu(value, device=None, dtype=None, out=None):
 
 def _make_config(cudagraph_mode: CUDAGraphMode):
     return SimpleNamespace(
-        parallel_config=SimpleNamespace(
+        parallel_config=ParallelConfig(
             prefill_context_parallel_size=2,
-            decode_context_parallel_size=1,
-            pipeline_parallel_size=1,
             dcp_comm_backend="ag_rs",
+            distributed_executor_backend="mp",
         ),
         model_config=SimpleNamespace(
             use_mla=True,
@@ -1073,16 +1072,25 @@ def test_moe_padding_matches_pcp_all_gather(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("pcp_world_size", "dcp_world_size", "expected"),
-    [(1, 1, False), (2, 1, True), (2, 2, False)],
+    ("pcp_world_size", "dcp_world_size", "gather", "expected"),
+    [
+        (1, 1, False, False),
+        (2, 1, False, True),
+        (2, 2, False, False),
+        (2, 2, True, True),
+        (2, 4, False, False),
+        (2, 4, True, True),
+    ],
 )
 def test_parallel_config_manages_decode_sharding(
-    pcp_world_size: int, dcp_world_size: int, expected: bool
+    pcp_world_size: int, dcp_world_size: int, gather: bool, expected: bool
 ):
     parallel_config = ParallelConfig(
         prefill_context_parallel_size=pcp_world_size,
         decode_context_parallel_size=dcp_world_size,
-        distributed_executor_backend="ray",
+        tensor_parallel_size=2,
+        dcp_gather=gather,
+        distributed_executor_backend="mp",
     )
 
     assert parallel_config.pcp_shard_decode_requests is expected

@@ -368,7 +368,11 @@ def test_attention_uses_draft_dcp_setting_inside_target_process_group(
     from vllm.v1.attention.backend import AttentionImplBase, AttentionMetadata
 
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(decode_context_parallel_size=configured_dcp)
+        parallel_config=ParallelConfig(
+            decode_context_parallel_size=configured_dcp,
+            tensor_parallel_size=configured_dcp,
+            distributed_executor_backend="mp",
+        )
     )
     monkeypatch.setattr(
         config_module, "get_current_vllm_config_or_none", lambda: config
@@ -383,7 +387,8 @@ def test_attention_uses_draft_dcp_setting_inside_target_process_group(
 
 
 @pytest.mark.parametrize("draft_dcp_size", [1, 4])
-def test_runner_marks_only_replicated_draft_caches(monkeypatch, draft_dcp_size):
+@pytest.mark.parametrize("gather", [False, True])
+def test_runner_marks_only_replicated_draft_caches(monkeypatch, draft_dcp_size, gather):
     layer = full_layer(
         AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
     )
@@ -396,9 +401,21 @@ def test_runner_marks_only_replicated_draft_caches(monkeypatch, draft_dcp_size):
     runner.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(sliding_window_cache_dtype=None)
     )
-    runner.dcp_size = 4
+    runner.parallel_config = ParallelConfig(
+        tensor_parallel_size=4,
+        decode_context_parallel_size=4,
+        dcp_gather=gather,
+        distributed_executor_backend="mp",
+    )
     runner.speculator = object.__new__(DFlashSpeculator)
-    runner.speculator.dcp_size = draft_dcp_size
+    runner.speculator.vllm_config = SimpleNamespace(
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=4,
+            decode_context_parallel_size=draft_dcp_size,
+            dcp_gather=gather,
+            distributed_executor_backend="mp",
+        )
+    )
     runner.speculator.draft_attn_layer_names = {"draft"}
 
     layer_configs = runner.get_kv_cache_layer_configs()

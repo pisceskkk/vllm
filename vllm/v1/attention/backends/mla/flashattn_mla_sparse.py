@@ -111,7 +111,7 @@ class FlashAttnMLASparseBackend(AttentionBackend):
 
         vllm_config = get_current_vllm_config_or_none()
         if vllm_config is not None and vllm_config.model_config is not None:
-            if vllm_config.parallel_config.decode_context_parallel_size > 1:
+            if vllm_config.parallel_config.attention_dcp_size > 1:
                 return "FlashAttention MLA Sparse does not support DCP for now"
 
             hf_text_config = vllm_config.model_config.hf_text_config
@@ -334,7 +334,7 @@ class FlashAttnMLASparseFA4Backend(FlashInferMLASparseTRTLLMBackend):
                     f"== (512, 64), got {dims}"
                 )
             # Under DCP the query is all-gathered: the kernel sees heads * dcp_size.
-            dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+            dcp_size = vllm_config.parallel_config.attention_dcp_size
             num_heads = vllm_config.model_config.get_num_attention_heads(
                 vllm_config.parallel_config
             )

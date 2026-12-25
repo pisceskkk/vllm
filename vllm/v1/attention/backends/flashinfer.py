@@ -143,7 +143,7 @@ def _native_mm_prefix(vllm_config: VllmConfig | None) -> bool:
     attention_config = vllm_config.attention_config
     return (
         # The DCP prefill's context/new-token split breaks the ranges.
-        vllm_config.parallel_config.decode_context_parallel_size == 1
+        vllm_config.parallel_config.attention_dcp_size == 1
         # The wrapper has no logits soft cap (e.g. Gemma 2 language models).
         and not getattr(model_config.hf_text_config, "attn_logit_softcapping", None)
         and (
@@ -797,7 +797,7 @@ class FlashInferBackend(AttentionBackend):
             return True
         pc = vllm_config.parallel_config
         mc = vllm_config.model_config
-        return pc.decode_context_parallel_size == 1 and can_use_trtllm_attention(
+        return pc.attention_dcp_size == 1 and can_use_trtllm_attention(
             mc.get_num_attention_heads(pc), mc.get_num_kv_heads(pc), is_prefill=False
         )
 
@@ -1484,7 +1484,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
     ) -> AttentionCGSupport:
         """Get the cudagraph support level for FlashInfer attention."""
         # XQA lacks LSE for DCP; DCP also cannot graph variable-length trtllm-gen.
-        if vllm_config.parallel_config.decode_context_parallel_size > 1:
+        if vllm_config.parallel_config.attention_dcp_size > 1:
             return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
 
         use_non_causal = vllm_config.attention_config.use_non_causal
@@ -1543,7 +1543,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         if not cls._uses_trtllm_gen_varlen_decode(
             vllm_config,
             cls._get_flashinfer_trtllm_api_decode_kernel(),
-            use_dcp=vllm_config.parallel_config.decode_context_parallel_size > 1,
+            use_dcp=vllm_config.parallel_config.attention_dcp_size > 1,
         ):
             return None
         # Longer requests are split off as prefills.
@@ -2561,7 +2561,7 @@ class FlashInferImpl(AttentionImpl):
 
         dcp_a2a = (
             vllm_config is not None
-            and vllm_config.parallel_config.decode_context_parallel_size > 1
+            and vllm_config.parallel_config.attention_dcp_size > 1
             and vllm_config.parallel_config.dcp_comm_backend == "a2a"
         )
         if dcp_a2a:

@@ -742,6 +742,8 @@ def create_kv_checksum_worker(
     """This worker's KV checksum worker, or None if KV checksums are off."""
     if not kv_checksum_enabled(vllm_config):
         return None
+    if vllm_config.parallel_config.generic_kvp_size > 1:
+        raise NotImplementedError("KV checksums do not support DCP gather.")
     pcp = get_pcp_group()
     dcp_size, dcp_rank = get_dcp_world_size_and_rank()
     interleave = vllm_config.parallel_config.cp_kv_cache_interleave_size

@@ -518,7 +518,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             scheduler_config.max_num_seqs * topk_tokens,
         )
         workspace_size = max(workspace_size, cache_config.block_size)
-        if vllm_config.parallel_config.decode_context_parallel_size > 1:
+        if vllm_config.parallel_config.attention_dcp_size > 1:
             return align_mla_chunked_context_workspace_size(vllm_config, workspace_size)
         return workspace_size
 
@@ -1056,7 +1056,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         cudagraph_mode = (
             vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
         )
-        dcp_size = parallel_config.decode_context_parallel_size
+        dcp_size = parallel_config.attention_dcp_size
         kv_transfer_config = vllm_config.kv_transfer_config
         # A disaggregated decode instance receives its prefills' KV, so it
         # would hold the gathered-context workspace for nothing.

@@ -111,7 +111,6 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     group_kernel_blocks,
 )
-from vllm.v1.worker.gpu.generic_kvp import get_generic_kvp_rank, get_generic_kvp_size
 
 from .metrics import MooncakeStoreConnectorStats
 
@@ -1730,17 +1729,16 @@ class MooncakeStoreWorker:
         self.pp_rank = (
             parallel_config.rank // (self.tp_size * self.pcp_size)
         ) % self.pp_size
-        self.dcp_size = get_dcp_group().world_size
-        self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_size > 1 else 0
-        # DCP gather: rank r stores page r of every scheduler block.
-        self.generic_kvp = get_generic_kvp_size() > 1
-        if self.generic_kvp:
-            self.dcp_size, self.dcp_rank = (
-                get_generic_kvp_size(),
-                get_generic_kvp_rank(),
-            )
-        # Writer copies follow TP x PCP chunk order, not DCP rank order.
+        self.dcp_size = parallel_config.kv_cache_dcp_size
+        self.generic_kvp = parallel_config.generic_kvp_size > 1
         self._tp_pcp_rank = self.tp_rank * self.pcp_size + self.pcp_rank
+        if self.generic_kvp:
+            self._dcp_writer_index, self.dcp_rank = divmod(
+                self.pcp_rank * self.tp_size + self.tp_rank, self.dcp_size
+            )
+        else:
+            self._dcp_writer_index = self._tp_pcp_rank // self.dcp_size
+            self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_size > 1 else 0
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
 
         assert vllm_config.kv_transfer_config is not None
@@ -2141,9 +2139,9 @@ class MooncakeStoreWorker:
             if start <= layer_range[0] < end
         )
 
-    def _group_metadata(
-        self, metadata: KeyMetadata, group_id: int, group: KVCacheGroup
-    ) -> KeyMetadata:
+    def _group_metadata(self, metadata: KeyMetadata, group_id: int) -> KeyMetadata:
+        # Interleave uses the local page. The store chunk spans all DCP shards.
+        group = self._kv_cache_config.prefix_cacheable_groups[group_id]
         if not self._shares_mla_keys(group):
             return dataclasses.replace(
                 metadata,
@@ -2161,13 +2159,15 @@ class MooncakeStoreWorker:
                     layer_specs,
                     local_tp_size=1,
                     store_shard_count=1,
-                    store_chunk_size=group.block_size,
+                    store_chunk_size=self._kv_cache_groups[group_id].block_size,
                 ),
             }
         )
+        interleave = (
+            group.block_size if self.generic_kvp else self.cp_kv_cache_interleave_size
+        )
         rank_namespace = (
-            f"@mla_dcp:{self.dcp_size}"
-            f"@dcp_interleave:{self.cp_kv_cache_interleave_size}"
+            f"@mla_dcp:{self.dcp_size}@dcp_interleave:{interleave}"
             if group.dcp_sharded
             else "@mla_replicated"
         )
@@ -2195,7 +2195,7 @@ class MooncakeStoreWorker:
             )
             plan = plans[group_idx] if plans is not None else None
             if plan is None:
-                group_metadata = self._group_metadata(metadata, group_idx, group)
+                group_metadata = self._group_metadata(metadata, group_idx)
                 range_objects = _group_range_objects(
                     group_metadata,
                     group,
@@ -2381,9 +2381,9 @@ class MooncakeStoreWorker:
         for group in self._kv_cache_groups:
             writer_index = self.tp_rank
             if self._shares_mla_keys(group):
-                writer_index = self._tp_pcp_rank
-                if group.dcp_sharded:
-                    writer_index //= self.dcp_size
+                writer_index = (
+                    self._dcp_writer_index if group.dcp_sharded else self._tp_pcp_rank
+                )
             indices.append(writer_index)
         return tuple(indices)
 

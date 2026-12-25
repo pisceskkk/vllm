@@ -414,23 +414,43 @@ def test_all_reduce_int(monkeypatch):
     assert seen == [(dist.ReduceOp.MIN, group), (dist.ReduceOp.MAX, group)]
 
 
+def _extensible_parallel_config(dcp_size=1, dcp_gather=False):
+    from vllm.config import ParallelConfig
+
+    return ParallelConfig(
+        tensor_parallel_size=dcp_size,
+        decode_context_parallel_size=dcp_size,
+        dcp_gather=dcp_gather,
+        distributed_executor_backend="mp",
+    )
+
+
 @pytest.mark.parametrize(
-    "elastic_ep,dcp_gather,match",
-    [(True, False, "elastic EP"), (False, True, "symmetric memory")],
+    "elastic_ep,dcp_size,dcp_gather,match",
+    [
+        (True, 1, False, "elastic EP"),
+        (False, 4, True, "symmetric memory"),
+        (False, 4, False, None),
+        (False, 1, True, None),
+        (False, 1, False, None),
+    ],
 )
 @pytest.mark.parametrize("requested", [None, True])
 def test_extensible_kv_cache_off_with_elastic_ep(
-    monkeypatch, requested, elastic_ep, dcp_gather, match
+    monkeypatch, requested, elastic_ep, dcp_size, dcp_gather, match
 ):
-    """Elastic EP scale-up skips warmup and reuses the profiled KV cache size,
-    so nothing would measure an extensible cache; `--dcp-gather` allocates the
-    cache from symmetric memory. Either way it stays off by default and an
-    explicit request is an error."""
+    """A no-op gather request keeps the extensible cache available."""
     import vllm.platforms
     from vllm.config.vllm import VllmConfig
 
+    parallel = _extensible_parallel_config(dcp_size, dcp_gather)
+    parallel.enable_elastic_ep = elastic_ep
     monkeypatch.setattr(
-        vllm.platforms, "current_platform", SimpleNamespace(is_cuda_alike=lambda: True)
+        vllm.platforms,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda_alike=lambda: True, is_rocm=lambda: False, is_xpu=lambda: False
+        ),
     )
     config = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -441,17 +461,15 @@ def test_extensible_kv_cache_off_with_elastic_ep(
             num_gpu_blocks_override=None,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(
-            enable_elastic_ep=elastic_ep, dcp_gather=dcp_gather
-        ),
+        parallel_config=parallel,
         kv_transfer_config=None,
     )
-    if requested:
+    if requested and match:
         with pytest.raises(ValueError, match=match):
             VllmConfig._resolve_extensible_kv_cache(config)
     else:
         VllmConfig._resolve_extensible_kv_cache(config)
-        assert config.cache_config.enable_extensible_kv_cache is False
+        assert config.cache_config.enable_extensible_kv_cache is (match is None)
 
 
 @pytest.mark.parametrize(
@@ -630,7 +648,7 @@ def _nixl_config_for_extensible_kv_cache(
             num_gpu_blocks_override=None,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(enable_elastic_ep=False, dcp_gather=False),
+        parallel_config=_extensible_parallel_config(),
         kv_transfer_config=transfer,
     )
 
@@ -742,7 +760,7 @@ def test_extensible_kv_cache_off_with_lmcache_mp(monkeypatch, multi, requested):
             num_gpu_blocks_override=None,
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
-        parallel_config=SimpleNamespace(enable_elastic_ep=False, dcp_gather=False),
+        parallel_config=_extensible_parallel_config(),
         kv_transfer_config=transfer,
     )
     if requested:

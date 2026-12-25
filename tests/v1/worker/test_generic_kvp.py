@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Generic KVP: layers see every rank's pages; only new writes persist."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,6 +10,14 @@ import pytest
 import torch
 
 import vllm.v1.worker.gpu.generic_kvp as kvp
+from tests.config_utils import create_test_vllm_config
+from tests.v1.core.utils import new_kv_cache_group
+from vllm.config import (
+    CUDAGraphMode,
+    KVTransferConfig,
+    ParallelConfig,
+    SpeculativeConfig,
+)
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 SIZE = 2
@@ -47,7 +56,6 @@ def _build(monkeypatch, layers: dict[str, _Layer]):
         rank=RANK,
         barrier=lambda: None,
     )
-    monkeypatch.setattr(kvp, "_size", SIZE)
     monkeypatch.setattr(kvp.torch.distributed, "get_rank", lambda: RANK)
     monkeypatch.setattr(kvp.torch.distributed, "new_group", lambda *a, **k: None)
     monkeypatch.setattr(kvp.symm_mem, "rendezvous", lambda *a: handle)
@@ -68,7 +76,9 @@ def _build(monkeypatch, layers: dict[str, _Layer]):
         block_sizes=[PAGE_TOKENS * SIZE],
         blocks_per_kv_block=[SIZE],
     )
-    runtime = kvp.GenericKVP(config, kv_caches, layers, block_tables, 0, set())
+    runtime = kvp.GenericKVP(
+        config, kv_caches, layers, block_tables, 0, set(), size=SIZE
+    )
     num_computed = np.zeros(4, dtype=np.int32)
     num_computed[[2, 0]] = PAGE_TOKENS * SIZE
     batch = SimpleNamespace(
@@ -153,23 +163,120 @@ def test_block_tables_kernel_block_size_expansion() -> None:
     ]
 
 
-def test_kv_cache_fraction_reserves_sharded_scratch_only(monkeypatch) -> None:
+def test_kv_cache_fraction_reserves_sharded_scratch_only() -> None:
     """Each sharded cache shape costs `N` pages of scratch per block; a
     replicated cache (e.g. a sliding window) shares blocks but needs none."""
-    monkeypatch.setattr(kvp, "_size", SIZE)
     page = SPEC.page_size_bytes
     specs = dict.fromkeys(NAMES, SPEC)
-    assert kvp.generic_kvp_kv_cache_fraction(specs) == pytest.approx(
+    assert kvp.generic_kvp_kv_cache_fraction(specs, size=SIZE) == pytest.approx(
         2 * page / (2 * page + SIZE * page)
     )
-    replicated = SPEC.__class__(
-        block_size=PAGE_TOKENS,
-        num_kv_heads=1,
-        head_size=8,
-        dtype=torch.uint8,
-        dcp_sharded=False,
-    )
+    replicated = replace(SPEC, dcp_sharded=False)
     mixed = {NAMES[0]: SPEC, NAMES[1]: replicated}
-    assert kvp.generic_kvp_kv_cache_fraction(mixed) == pytest.approx(
+    assert kvp.generic_kvp_kv_cache_fraction(mixed, size=SIZE) == pytest.approx(
         page / (page + SIZE * page)
     )
+    assert kvp.generic_kvp_kv_cache_fraction(mixed, size=1) == 1.0
+    assert kvp.generic_kvp_kv_cache_fraction({"draft": replicated}, size=4) == 1.0
+
+    mixed["indexer"] = replace(SPEC, head_size=16)
+    assert kvp.generic_kvp_kv_cache_fraction(mixed, size=4) == pytest.approx(1 / 5)
+
+
+def _parallel(size, gather):
+    return ParallelConfig(
+        tensor_parallel_size=4,
+        decode_context_parallel_size=size,
+        dcp_gather=gather,
+        distributed_executor_backend="mp",
+    )
+
+
+@pytest.mark.parametrize("draft_size", [1, 4])
+def test_gather_preserves_target_and_draft_storage(draft_size):
+    from transformers import DeepseekV3Config
+
+    from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
+
+    config = create_test_vllm_config(
+        DeepseekV3Config(
+            architectures=["DeepseekV3ForCausalLM"],
+            hidden_size=128,
+            num_hidden_layers=2,
+            num_nextn_predict_layers=1,
+            num_attention_heads=8,
+            num_key_value_heads=8,
+        )
+    )
+    config.parallel_config = parallel = _parallel(4, True)
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_producer"
+    )
+    config.speculative_config = spec = SpeculativeConfig(
+        method="mtp",
+        num_speculative_tokens=1,
+        target_model_config=config.model_config,
+        target_parallel_config=parallel,
+        draft_decode_context_parallel_size=draft_size,
+    )
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+    before = vars(parallel).copy(), vars(spec).copy()
+    kvp.maybe_enter_generic_kvp_mode(config)
+    assert (vars(parallel), vars(spec)) == before
+    assert config.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+    draft = MTPSpeculator(config, torch.device("cpu"))
+    assert draft.dcp_size == parallel.attention_dcp_size == 1
+    assert draft.vllm_config.parallel_config.kv_cache_dcp_size == draft_size
+    assert draft.vllm_config.parallel_config.generic_kvp_size == draft_size
+    assert parallel.kv_cache_dcp_size == parallel.generic_kvp_size == 4
+
+    other = create_test_vllm_config()
+    for size, gather in [(1, True), (1, False), (4, False)]:
+        other.parallel_config = pc = _parallel(size, gather)
+        other.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+        kvp.maybe_enter_generic_kvp_mode(other)
+        assert pc.kv_cache_dcp_size == pc.attention_dcp_size == size
+        assert pc.generic_kvp_size == 1 and pc.dcp_gather is gather
+        assert other.compilation_config.cudagraph_mode == CUDAGraphMode.FULL
+    assert parallel.generic_kvp_size == 4
+
+
+@pytest.mark.parametrize(
+    "sharded,blocks,padded,columns", [(True, 3, 4, 16), (False, 9, 10, 10)]
+)
+def test_indexer_and_block_tables_agree_on_padded_gather_width(
+    monkeypatch, sharded, blocks, padded, columns
+):
+    from vllm.v1.attention.backends.mla import indexer
+    from vllm.v1.worker.gpu import buffer_utils
+    from vllm.v1.worker.gpu.block_table import BlockTables
+    from vllm.v1.worker.utils import AttentionGroup
+
+    monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: False)
+    config = create_test_vllm_config(model_config_kwargs={"max_model_len": 513})
+    config.parallel_config = pc = _parallel(4, True)
+    spec = replace(SPEC, block_size=64, head_size=128, dcp_sharded=sharded)
+    group = new_kv_cache_group(["layer"], spec)
+    width = group.block_table_width(config, 513)
+    assert width == padded
+    assert group.max_num_blocks_per_req(config) == blocks
+    device = torch.device("cpu")
+    tables = BlockTables(
+        block_sizes=[64 * (pc.generic_kvp_size if sharded else 1)],
+        kernel_block_sizes=[64],
+        max_num_reqs=2,
+        max_num_batched_tokens=32,
+        max_num_blocks_per_group=[width],
+        device=device,
+        cp_size=pc.attention_dcp_size,
+        dcp_sharded=[sharded],
+    )
+    tables.append_block_ids(0, (list(range(1, blocks + 1)),), overwrite=True)
+    assert tables.num_blocks.np[0, 0] == blocks * (4 if sharded else 1)
+    attn = AttentionGroup(indexer.DeepseekV32IndexerBackend, ["layer"], spec, 0)
+    attn.create_metadata_builders(config, device, kv_cache_group=group)
+    builder = attn.get_metadata_builder()
+    assert isinstance(builder, indexer.DeepseekV32IndexerMetadataBuilder)
+    assert builder.dcp_world_size == 1
+    assert tables.input_block_tables[0].shape[1] == columns
+    assert builder.expanded_block_table_buffer.shape[1] == columns

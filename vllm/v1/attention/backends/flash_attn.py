@@ -186,7 +186,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
         capability = current_platform.get_device_capability()
         major = capability.major if capability is not None else None
         if (
-            vllm_config.parallel_config.decode_context_parallel_size != 1
+            vllm_config.parallel_config.attention_dcp_size != 1
             or vllm_config.model_config.rswa_window is not None
             or kv_cache_spec.kv_quant_mode != KVQuantMode.NONE
             or kv_cache_spec.dtype not in FA4_DENSE_FLOAT_DTYPES
@@ -1346,7 +1346,7 @@ class FlashAttentionImpl(AttentionImpl):
 
         dcp_a2a = (
             vllm_config is not None
-            and vllm_config.parallel_config.decode_context_parallel_size > 1
+            and vllm_config.parallel_config.attention_dcp_size > 1
             and vllm_config.parallel_config.dcp_comm_backend == "a2a"
         )
         self.dcp_combine = dcp_a2a_lse_reduce if dcp_a2a else cp_lse_ag_out_rs
