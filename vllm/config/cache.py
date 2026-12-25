@@ -481,6 +481,7 @@ class CacheConfig:
             "skip_page_size_padded",
             "user_specified_block_size",
             "_block_size_resolved",
+            "_dcp_sharded_block_sizes",
             "_extensible_kv_cache_resolved",
             # Post-init/derived counters
             "num_gpu_blocks",
@@ -506,6 +507,9 @@ class CacheConfig:
 
     _block_size_resolved: bool = field(default=False, init=False)
     """Guard against pydantic re-running _apply_block_size_default."""
+
+    _dcp_sharded_block_sizes: tuple[int, ...] = field(default=(), init=False)
+    """Local block sizes of DCP-sharded KV cache groups for DCP validation."""
 
     _extensible_kv_cache_resolved: bool = field(default=False, init=False)
     """Set once `enable_extensible_kv_cache` has been settled for the model."""

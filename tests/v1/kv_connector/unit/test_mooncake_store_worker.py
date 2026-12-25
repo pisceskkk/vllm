@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import contextlib
+import copy
 import ctypes
 import itertools
 import json
@@ -7070,23 +7071,32 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
         *,
         window=512,
         layout="LBNHC",
-        interleave=1,
+        interleave: int | None = 1,
+        dcp_gather=False,
         store_options=None,
         register=False,
         window_sharded=False,
         mixed_full=False,
         mla=True,
     ):
+        import vllm.v1.worker.gpu.generic_kvp as generic_kvp
+        from vllm.v1.worker.worker_base import WorkerBase
+
         world_size = tp * pcp
         monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
         monkeypatch.setattr(
             torch.distributed, "get_world_size", lambda *args: world_size
         )
+        monkeypatch.setattr(generic_kvp, "_size", dcp if dcp_gather else 1)
         dcp_order = [p * tp + t for t in range(tp) for p in range(pcp)]
+        worker_dcp = 1 if dcp_gather else dcp
         rank_sets = {
             "tp": [list(range(p * tp, (p + 1) * tp)) for p in range(pcp)],
             "pcp": [[p * tp + t for p in range(pcp)] for t in range(tp)],
-            "dcp": [sorted(dcp_order[i : i + dcp]) for i in range(0, world_size, dcp)],
+            "dcp": [
+                sorted(dcp_order[i : i + worker_dcp])
+                for i in range(0, world_size, worker_dcp)
+            ],
             "pp": [[i] for i in range(world_size)],
             "world": [list(range(world_size))],
         }
@@ -7103,8 +7113,13 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
             worker, "get_tensor_model_parallel_rank", lambda: groups["tp"].rank_in_group
         )
         monkeypatch.setattr(worker, "get_tensor_model_parallel_world_size", lambda: tp)
-        cache_config = CacheConfig(block_size=128, enable_prefix_caching=True)
-        cache_config.kv_cache_layout = layout
+        cache_config = CacheConfig(
+            block_size=128,
+            enable_prefix_caching=True,
+            enable_extensible_kv_cache=False,
+        )
+        if interleave is not None:
+            cache_config.kv_cache_layout = layout
         selected_model = model_dir
         if not mla:
             selected_model = tmp_path / "gqa-model"
@@ -7134,7 +7149,9 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
                 tensor_parallel_size=tp,
                 prefill_context_parallel_size=pcp,
                 decode_context_parallel_size=dcp,
-                cp_kv_cache_interleave_size=interleave,
+                dcp_gather=dcp_gather,
+                cp_kv_cache_interleave_size=interleave or 1,
+                _allow_auto_resolve_cp_interleave_size=interleave is None,
                 rank=rank,
                 distributed_executor_backend="mp",
             ),
@@ -7184,9 +7201,25 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
                 num_blocks=8, kv_cache_tensors=[], kv_cache_groups=groups_to_store
             )
         )
-        store_connector.MooncakeStoreConnector._validate_kv_cache_config(config, cache)
-        with set_current_vllm_config(config):
-            result = worker.MooncakeStoreWorker(config, cache)
+        worker_config = config
+        if interleave is None:
+            worker_base = object.__new__(WorkerBase)
+            worker_base.vllm_config = copy.deepcopy(config)
+            if dcp_gather:
+                worker_base.vllm_config.parallel_config.decode_context_parallel_size = 1
+            config.adjust_dcp_kv_cache_interleave_size(cache.kv_cache_groups)
+            worker_base.set_kv_cache_layout(
+                layout, config.parallel_config.cp_kv_cache_interleave_size
+            )
+            worker_config = worker_base.vllm_config
+        elif dcp_gather:
+            worker_config = copy.deepcopy(config)
+            worker_config.parallel_config.decode_context_parallel_size = 1
+        store_connector.MooncakeStoreConnector._validate_kv_cache_config(
+            worker_config, cache
+        )
+        with set_current_vllm_config(worker_config):
+            result = worker.MooncakeStoreWorker(worker_config, cache)
             if register:
                 result.register_kv_caches(
                     {
@@ -7345,3 +7378,45 @@ def test_shared_mla_keys_isolate_incompatible_layouts(
         if base.token_dbs[g].store_layout.key_for(0, h)
         != other.token_dbs[g].store_layout.key_for(0, h)
     } == changed_groups
+
+
+def test_auto_adjusted_dcp_interleave_propagates_across_native_and_gather_workers(
+    mla_store_worker_factory,
+):
+    dcp = 4
+    h = BlockHash(b"k" * 32)
+    native_ranks = [
+        mla_store_worker_factory(4, 1, dcp, rank, interleave=None, dcp_gather=False)
+        for rank in range(dcp)
+    ]
+    gather_ranks = [
+        mla_store_worker_factory(1, 4, dcp, rank, interleave=None, dcp_gather=True)
+        for rank in range(dcp)
+    ]
+
+    for rank_worker in (*native_ranks, *gather_ranks):
+        assert rank_worker.cp_kv_cache_interleave_size == 128
+        assert rank_worker.coord.lcm_block_size == 128 * dcp
+    assert all(not r.generic_kvp for r in native_ranks)
+    assert all(r.generic_kvp for r in gather_ranks)
+
+    native_sharded = {
+        r.dcp_rank: r.token_dbs[0].store_layout.key_for(0, h) for r in native_ranks
+    }
+    gather_sharded = {
+        r.dcp_rank: r.token_dbs[0].store_layout.key_for(0, h) for r in gather_ranks
+    }
+    assert native_sharded == gather_sharded
+    assert all(
+        "@mla_dcp:4@dcp_interleave:128@" in key for key in native_sharded.values()
+    )
+
+    native_replicated = {
+        r.token_dbs[1].store_layout.key_for(0, h) for r in native_ranks
+    }
+    gather_replicated = {
+        r.token_dbs[1].store_layout.key_for(0, h) for r in gather_ranks
+    }
+    assert len(native_replicated) == 1
+    assert native_replicated == gather_replicated
+    assert "@mla_replicated@" in next(iter(native_replicated))

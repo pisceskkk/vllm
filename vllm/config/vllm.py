@@ -3,6 +3,7 @@
 
 import copy
 import getpass
+import math
 import os
 import sys
 import tempfile
@@ -94,6 +95,20 @@ else:
     KVCacheGroup = Any
 
 logger = init_logger(__name__)
+
+_MOONCAKE_STORE_AUTO_INTERLEAVE_CONNECTORS = frozenset(
+    {
+        "LMCacheMPConnector",
+        "MooncakeConnector",
+        "MooncakePullConnector",
+        "MooncakeStoreConnector",
+        "MoRIIOConnector",
+        "NixlConnector",
+        "NixlPullConnector",
+        "OffloadingConnector",
+        "SimpleCPUOffloadConnector",
+    }
+)
 
 _QWEN3_5_ARCHITECTURES = frozenset(
     {
@@ -4054,15 +4069,25 @@ class VllmConfig:
     def adjust_dcp_kv_cache_interleave_size(
         self, kv_cache_groups: list["KVCacheGroup"]
     ) -> None:
-        """Resolve the NIXL and MoRIIO P/D DCP interleave from the global KV
-        cache groups.
+        """Resolve the NIXL, MoRIIO, and MooncakeStore DCP interleave from the
+        global KV cache groups.
 
         Called once by the engine core before profiling; workers only assign the
         result via `set_kv_cache_layout`.
         """
+        if not kv_cache_groups:
+            return
+        sharded_groups = [
+            g for g in kv_cache_groups if getattr(g, "dcp_sharded", False)
+        ]
         if (
-            not kv_cache_groups
-            or self.kv_transfer_config is None
+            cache_config := getattr(self, "cache_config", None)
+        ) is not None and hasattr(cache_config, "_dcp_sharded_block_sizes"):
+            cache_config._dcp_sharded_block_sizes = tuple(
+                g.block_size for g in sharded_groups
+            )
+        if (
+            self.kv_transfer_config is None
             or not self.kv_transfer_config.is_kv_transfer_instance
         ):
             return
@@ -4082,6 +4107,7 @@ class VllmConfig:
                 "deprecated when PCP is fully supported."
             )
 
+        use_gcd = False
         if self.kv_transfer_config.has_connector("MoRIIOConnector"):
             # MoRIIO copies each group of interleaved tokens separately. ROCm's
             # MLA backend needs interleave 1 for speculative decoding with DCP.
@@ -4092,9 +4118,22 @@ class VllmConfig:
                 return
             # Recurrent-state groups are not split by DCP and can have block
             # sizes that do not divide the attention block size.
-            kv_cache_groups = [g for g in kv_cache_groups if g.dcp_sharded]
-            if not kv_cache_groups:
+            if not sharded_groups:
                 return
+            kv_cache_groups = sharded_groups
+        elif self.kv_transfer_config.has_connector("MooncakeStoreConnector") and all(
+            child.get("kv_connector") in _MOONCAKE_STORE_AUTO_INTERLEAVE_CONNECTORS
+            and child.get("kv_connector_module_path") is None
+            for child in self.kv_transfer_config._connector_children()
+        ):
+            if (
+                self.parallel_config.dcp_kv_cache_interleave_size > 1
+                or self.parallel_config.cp_kv_cache_interleave_size > 1
+                or not sharded_groups
+            ):
+                return
+            kv_cache_groups = sharded_groups
+            use_gcd = True
         elif not self.kv_transfer_config.has_connector("NixlPullConnector"):
             return
         if not self.parallel_config._allow_auto_resolve_cp_interleave_size:
@@ -4102,7 +4141,11 @@ class VllmConfig:
 
         # Get the kernel block_size, but don't use resolve_kv_cache_block_size to avoid
         # scaling by dcp_size (we need the local block_size here).
-        local_block_size = min(g.block_size for g in kv_cache_groups)
+        local_block_size = (
+            math.gcd(*(g.block_size for g in kv_cache_groups))
+            if use_gcd
+            else min(g.block_size for g in kv_cache_groups)
+        )
         if self.parallel_config.cp_kv_cache_interleave_size != local_block_size:
             interleave = self.parallel_config.cp_kv_cache_interleave_size
             self.parallel_config.cp_kv_cache_interleave_size = local_block_size
@@ -4122,19 +4165,20 @@ class VllmConfig:
         Called after Platform.update_block_size_for_backend() has
         finalised block_size.
         """
-        block_size = self.cache_config.block_size
+        block_sizes = getattr(self.cache_config, "_dcp_sharded_block_sizes", ()) or (
+            self.cache_config.block_size,
+        )
 
-        # Runs after adjust_dcp_kv_cache_interleave_size, so an auto-resolved NIXL
+        # Runs after adjust_dcp_kv_cache_interleave_size, so an auto-resolved
         # interleave is already the local block size here.
         if self.parallel_config.decode_context_parallel_size > 1:
-            assert (
-                self.parallel_config.cp_kv_cache_interleave_size <= block_size
-                and block_size % self.parallel_config.cp_kv_cache_interleave_size == 0
-            ), (
-                f"Block_size({block_size}) should be greater "
-                "than or equal to and divisible by cp_kv_cache_interleave_size "
-                f"({self.parallel_config.cp_kv_cache_interleave_size})."
-            )
+            interleave = self.parallel_config.cp_kv_cache_interleave_size
+            for block_size in block_sizes:
+                assert interleave <= block_size and block_size % interleave == 0, (
+                    f"Block_size({block_size}) should be greater "
+                    "than or equal to and divisible by cp_kv_cache_interleave_size "
+                    f"({interleave})."
+                )
         # Mamba prefix caching constraints
         if (
             self.cache_config.enable_prefix_caching

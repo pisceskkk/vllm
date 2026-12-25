@@ -287,7 +287,10 @@ than writing duplicate copies of the same Store object.
 
 Sharing requires the same model, cache prefix, layer grouping, physical
 cache layout, value schema, and allocation policy. Sharded groups also require
-matching DCP size and `cp_kv_cache_interleave_size`; sliding-window policies
+matching DCP size and `cp_kv_cache_interleave_size`; when
+`--cp-kv-cache-interleave-size` is omitted with `DCP > 1`, vLLM resolves it to
+the local DCP-sharded KV block size (matching `--dcp-gather`), while explicit
+values take precedence. Sliding-window policies
 must agree on their window and retained-token settings. Configure the same
 `cache_prefix` on every sharing endpoint. A different `store_tp_size` fallback
 does not change these MLA keys when DCP is enabled.
