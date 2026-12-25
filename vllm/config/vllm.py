@@ -2435,6 +2435,7 @@ class VllmConfig:
 
         self._disable_cudagraphs_for_stock_torch_compile()
         self._validate_model_runner()
+        self.parallel_config.dcp_gather = self.resolve_dcp_gather()
         self._resolve_extensible_kv_cache()
 
         self._validate_profiler_config()
@@ -3994,6 +3995,46 @@ class VllmConfig:
         compilation_config.cudagraph_mode = CUDAGraphMode.NONE
         compilation_config.max_cudagraph_capture_size = 0
         compilation_config.cudagraph_capture_sizes = []
+
+    def resolve_dcp_gather(self) -> bool:
+        """Choose the DCP mode before workers initialize their process groups."""
+        parallel = self.parallel_config
+        model = self.model_config
+        if parallel.decode_context_parallel_size <= 1 or model is None:
+            return False
+
+        reason = "--dcp-gather was specified"
+        if parallel.dcp_gather is not True:
+            from vllm.v1.attention.selector import get_dcp_backend
+
+            backend = get_dcp_backend(self)
+            if backend.supports_dcp():
+                return False
+            reason = f"{backend.__name__} does not support native DCP"
+            if parallel.dcp_gather is False:
+                raise ValueError(f"{reason} and --no-dcp-gather was specified.")
+
+        # Only these MLA implementations bracket cache access with GenericKVP.
+        arch = model.architecture
+        whitelisted = arch in {
+            "DeepseekV2ForCausalLM",
+            "DeepseekV3ForCausalLM",
+            "DeepseekV32ForCausalLM",
+            "GlmMoeDsaForCausalLM",
+        } or (
+            arch in {"DeepseekV4ForCausalLM", "DeepseekV4ForConditionalGeneration"}
+            and model.hf_text_config.model_type == "deepseek_v4"
+        )
+        if not model.use_mla or not whitelisted:
+            raise ValueError(f"{reason} but {arch} is not whitelisted for generic KVP.")
+        if parallel.dcp_gather is None:
+            logger.warning(
+                "%s. Falling back to generic KVP for %s adds peer transfers "
+                "and scratch cache memory.",
+                reason,
+                arch,
+            )
+        return True
 
     def _validate_model_runner(self) -> None:
         unsupported = self._get_model_runner_unsupported_features()

@@ -606,9 +606,10 @@ class ParallelConfig:
     attention kernels and KV cache layout support groups spanning whole KV
     heads can declare `supports_multi_kv_head_dcp = True` on the model class."""
 
-    dcp_gather: bool = False
-    """Run DCP by gathering each layer's KV shards into a replicated scratch
-    cache, for MLA attention that cannot run DCP natively."""
+    dcp_gather: bool | None = None
+    """Gather each layer's KV shards into a replicated scratch cache. By
+    default, prefer native DCP and fall back to gather on supported models.
+    Set False to require native DCP."""
 
     dcp_kv_cache_interleave_size: int = 1
     """
