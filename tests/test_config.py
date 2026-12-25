@@ -66,6 +66,7 @@ from vllm.transformers_utils.config import (
     try_get_dense_modules,
 )
 from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
@@ -1093,38 +1094,31 @@ def test_mooncake_store_dcp_interleave_auto_adjust_and_precedence(
 
 
 @pytest.mark.parametrize(
-    ("peer_connector", "with_mtp", "module_path", "expected"),
+    ("peer_connector", "with_mtp", "module_path", "groups_kind", "expected"),
     [
-        (None, False, None, 16),
-        ("NixlConnector", False, None, 16),
-        ("NixlPullConnector", False, None, 16),
-        ("MoRIIOConnector", False, None, 16),
-        ("MoRIIOConnector", True, None, 1),
-        ("MooncakeConnector", False, None, 16),
-        ("MooncakePullConnector", False, None, 16),
-        ("OffloadingConnector", False, None, 16),
-        ("SimpleCPUOffloadConnector", False, None, 16),
-        ("LMCacheMPConnector", False, None, 16),
-        ("NixlPushConnector", False, None, 1),
-        ("UMBPStoreConnector", False, None, 1),
-        ("LMCacheConnectorV1", False, None, 1),
-        ("ExampleConnector", False, None, 1),
-        ("OffloadingConnector", False, "custom.connector_mod", 1),
+        (None, False, None, "single", 16),
+        (None, False, "custom.connector_mod", "single", 1),
+        ("SimpleCPUOffloadConnector", False, None, "single", 16),
+        ("SimpleCPUOffloadConnector", False, "custom.connector_mod", "single", 1),
+        # Untouched NixlPull / MoRIIO precedence (min across all / sharded groups):
+        ("NixlConnector", False, None, "sharded16_unsharded8", 8),
+        ("NixlPullConnector", False, None, "sharded16_unsharded8", 8),
+        ("MoRIIOConnector", False, None, "sharded16_sharded24", 16),
+        ("MoRIIOConnector", True, None, "single", 1),
+        # Unproven or incompatible MultiConnector peers do not auto-adjust:
+        ("MooncakeConnector", False, None, "single", 1),
+        ("MooncakePullConnector", False, None, "single", 1),
+        ("LMCacheMPConnector", False, None, "single", 1),
+        ("OffloadingConnector", False, None, "single", 1),
+        ("NixlPushConnector", False, None, "single", 1),
+        ("UMBPStoreConnector", False, None, "single", 1),
+        ("LMCacheConnectorV1", False, None, "single", 1),
+        ("ExampleConnector", False, None, "single", 1),
     ],
 )
 def test_mooncake_store_multi_connector_dcp_interleave(
-    peer_connector, with_mtp, module_path, expected
+    peer_connector, with_mtp, module_path, groups_kind, expected
 ):
-    connectors = [{"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_both"}]
-    if peer_connector is not None:
-        peer: dict[str, object] = {
-            "kv_connector": peer_connector,
-            "kv_role": "kv_both",
-        }
-        if module_path is not None:
-            peer["kv_connector_module_path"] = module_path
-        connectors.insert(0, peer)
-
     config = VllmConfig(
         cache_config=CacheConfig(block_size=16, enable_extensible_kv_cache=False),
         device_config=DeviceConfig(device="cpu"),
@@ -1134,16 +1128,126 @@ def test_mooncake_store_multi_connector_dcp_interleave(
             distributed_executor_backend="mp",
         ),
     )
-    config.kv_transfer_config = KVTransferConfig(
-        kv_connector="MultiConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config={"connectors": connectors},
+    if peer_connector is None and module_path is not None:
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="MooncakeStoreConnector",
+            kv_role="kv_both",
+            kv_connector_module_path=module_path,
+        )
+    else:
+        connectors = [{"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_both"}]
+        if peer_connector is not None:
+            peer: dict[str, object] = {
+                "kv_connector": peer_connector,
+                "kv_role": "kv_both",
+            }
+            if module_path is not None:
+                peer["kv_connector_module_path"] = module_path
+            connectors.insert(0, peer)
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"connectors": connectors},
+        )
+    if with_mtp:
+        config.speculative_config = fake_speculative_config(method="mtp")
+    if groups_kind == "sharded16_unsharded8":
+        groups = [
+            _make_sharded_mla_group(16, dcp_sharded=True),
+            _make_sharded_mla_group(8, dcp_sharded=False),
+        ]
+    elif groups_kind == "sharded16_sharded24":
+        groups = [
+            _make_sharded_mla_group(16, dcp_sharded=True),
+            _make_sharded_mla_group(24, dcp_sharded=True),
+        ]
+    else:
+        groups = [_make_sharded_mla_group(16)]
+    config.adjust_dcp_kv_cache_interleave_size(groups)
+
+    assert config.parallel_config.cp_kv_cache_interleave_size == expected
+
+
+@pytest.mark.parametrize(
+    (
+        "backend",
+        "backend_per_kind",
+        "is_rocm",
+        "with_mtp",
+        "use_mla",
+        "dcp_gather",
+        "expected",
+    ),
+    [
+        ("FLASHINFER_MLA", {}, False, False, True, False, 1),
+        ("FLASHINFER_MLA", {}, False, False, True, True, 16),
+        (None, {"mla_attention": "FLASHINFER_MLA"}, False, False, True, False, 1),
+        (None, {"mla_attention": "FLASHINFER_MLA"}, False, False, True, True, 16),
+        (
+            "FLASHINFER_MLA",
+            {"mla_attention": "FLASH_ATTN_MLA"},
+            False,
+            False,
+            True,
+            False,
+            16,
+        ),
+        (None, {}, True, True, True, False, 1),
+        (None, {}, True, True, True, True, 16),
+        (None, {}, True, False, True, False, 16),
+        (None, {}, True, True, False, False, 16),
+    ],
+)
+def test_mooncake_store_dcp_interleave_native_mla_backend_guards(
+    monkeypatch,
+    backend,
+    backend_per_kind,
+    is_rocm,
+    with_mtp,
+    use_mla,
+    dcp_gather,
+    expected,
+):
+    monkeypatch.setattr("vllm.config.vllm.current_platform.is_rocm", lambda: is_rocm)
+    attn_cfg = AttentionConfig(
+        backend=AttentionBackendEnum[backend] if backend is not None else None,
+        backend_per_kind={
+            k: AttentionBackendEnum[v] for k, v in backend_per_kind.items()
+        },
+    )
+    config = VllmConfig(
+        attention_config=attn_cfg,
+        cache_config=CacheConfig(block_size=16, enable_extensible_kv_cache=False),
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            decode_context_parallel_size=2,
+            dcp_gather=dcp_gather,
+            distributed_executor_backend="mp",
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeStoreConnector",
+            kv_role="kv_both",
+        ),
     )
     if with_mtp:
         config.speculative_config = fake_speculative_config(method="mtp")
-    groups = [_make_sharded_mla_group(16)]
+    if use_mla:
+        groups = [_make_sharded_mla_group(16)]
+    else:
+        gqa_spec = AttentionSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.float16,
+            dcp_sharded=True,
+        )
+        groups = [
+            KVCacheGroup.from_layers(
+                {"gqa.0": FullAttentionManager.layer_config(gqa_spec)}
+            )
+        ]
     config.adjust_dcp_kv_cache_interleave_size(groups)
-
     assert config.parallel_config.cp_kv_cache_interleave_size == expected
 
 
@@ -1206,15 +1310,19 @@ def test_mooncake_store_dcp_interleave_heterogeneous_and_non_sharded_groups():
     cfg.adjust_dcp_kv_cache_interleave_size(hybrid_groups)
     assert cfg.parallel_config.cp_kv_cache_interleave_size == 128
     # EngineCore lowers cache_config.block_size to min(prefix_cacheable) == 32;
-    # validate_block_size must still validate against DCP-sharded group(s) (128).
+    # validate_block_size(hybrid_groups) validates DCP-sharded group(s) (128)
+    # without storing mutable state on CacheConfig.
     cfg.cache_config.block_size = 32
-    cfg.validate_block_size()
+    cfg.validate_block_size(hybrid_groups)
+    cfg.adjust_dcp_kv_cache_interleave_size([])
+    with pytest.raises(AssertionError, match=r"Block_size\(32\).*divisible by"):
+        cfg.validate_block_size()
 
     bad_hybrid_cfg = _make_cfg(explicit_interleave=48)
     bad_hybrid_cfg.adjust_dcp_kv_cache_interleave_size(hybrid_groups)
     bad_hybrid_cfg.cache_config.block_size = 32
     with pytest.raises(AssertionError, match=r"Block_size\(128\).*divisible by"):
-        bad_hybrid_cfg.validate_block_size()
+        bad_hybrid_cfg.validate_block_size(hybrid_groups)
 
     # Heterogeneous DCP-sharded groups resolve to GCD so every sharded group divides.
     hetero_sharded_groups = [
@@ -1225,18 +1333,20 @@ def test_mooncake_store_dcp_interleave_heterogeneous_and_non_sharded_groups():
     gcd_cfg.adjust_dcp_kv_cache_interleave_size(hetero_sharded_groups)
     assert gcd_cfg.parallel_config.cp_kv_cache_interleave_size == 8
     gcd_cfg.cache_config.block_size = 16
-    gcd_cfg.validate_block_size()
+    gcd_cfg.validate_block_size(hetero_sharded_groups)
 
     bad_hetero_cfg = _make_cfg(explicit_interleave=16)
     bad_hetero_cfg.adjust_dcp_kv_cache_interleave_size(hetero_sharded_groups)
     bad_hetero_cfg.cache_config.block_size = 16
     with pytest.raises(AssertionError, match=r"Block_size\(24\).*divisible by"):
-        bad_hetero_cfg.validate_block_size()
+        bad_hetero_cfg.validate_block_size(hetero_sharded_groups)
 
     # Only non-sharded groups -> interleave remains 1.
     unsharded_only_cfg = _make_cfg()
     unsharded_only_cfg.adjust_dcp_kv_cache_interleave_size(hybrid_groups[1:])
     assert unsharded_only_cfg.parallel_config.cp_kv_cache_interleave_size == 1
+    unsharded_only_cfg.cache_config.block_size = 32
+    unsharded_only_cfg.validate_block_size(hybrid_groups[1:])
 
 
 @pytest.mark.parametrize(

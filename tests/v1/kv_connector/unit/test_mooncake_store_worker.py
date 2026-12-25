@@ -7070,6 +7070,7 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
         rank,
         *,
         window=512,
+        window_block_size=128,
         layout="LBNHC",
         interleave: int | None = 1,
         dcp_gather=False,
@@ -7178,7 +7179,9 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
                 make_kv_cache_group_from_specs(
                     {
                         "model.layers.1.self_attn": replace(
-                            full, dcp_sharded=window_sharded
+                            full,
+                            block_size=window_block_size,
+                            dcp_sharded=window_sharded,
                         )
                     },
                     manager_config=SlidingWindowManager.config(sliding_window=window),
@@ -7420,3 +7423,123 @@ def test_auto_adjusted_dcp_interleave_propagates_across_native_and_gather_worker
     assert len(native_replicated) == 1
     assert native_replicated == gather_replicated
     assert "@mla_replicated@" in next(iter(native_replicated))
+
+    # Explicit sub-block interleave: Gather still keys by physical block_size (128),
+    # isolating it from native DCP at interleave=16 or 1.
+    native_sub = mla_store_worker_factory(4, 1, dcp, 0, interleave=16, dcp_gather=False)
+    gather_sub = mla_store_worker_factory(1, 4, dcp, 0, interleave=16, dcp_gather=True)
+    assert "@mla_dcp:4@dcp_interleave:16@" in native_sub.token_dbs[
+        0
+    ].store_layout.key_for(0, h)
+    assert "@mla_dcp:4@dcp_interleave:128@" in gather_sub.token_dbs[
+        0
+    ].store_layout.key_for(0, h)
+    assert native_sub.token_dbs[0].store_layout.key_for(0, h) != gather_sub.token_dbs[
+        0
+    ].store_layout.key_for(0, h)
+
+    # Heterogeneous DCP-sharded groups (128, 256 -> GCD 128; 128, 192 -> GCD 64):
+    # Gather keys each group by its own physical block_size (128, 192), isolating
+    # both groups from native DCP's GCD interleave (64).
+    native_hetero = mla_store_worker_factory(
+        4,
+        1,
+        dcp,
+        0,
+        interleave=None,
+        dcp_gather=False,
+        window_sharded=True,
+        window_block_size=192,
+        store_options={"cache_prefix": "hetero"},
+    )
+    gather_hetero = mla_store_worker_factory(
+        4,
+        1,
+        dcp,
+        0,
+        interleave=None,
+        dcp_gather=True,
+        window_sharded=True,
+        window_block_size=192,
+        store_options={"cache_prefix": "hetero"},
+    )
+    assert native_hetero.cp_kv_cache_interleave_size == 64
+    assert "@mla_dcp:4@dcp_interleave:64@" in native_hetero.token_dbs[
+        0
+    ].store_layout.key_for(0, h)
+    assert "@mla_dcp:4@dcp_interleave:64@" in native_hetero.token_dbs[
+        1
+    ].store_layout.key_for(0, h)
+    assert "@mla_dcp:4@dcp_interleave:128@" in gather_hetero.token_dbs[
+        0
+    ].store_layout.key_for(0, h)
+    assert "@mla_dcp:4@dcp_interleave:192@" in gather_hetero.token_dbs[
+        1
+    ].store_layout.key_for(0, h)
+
+
+@pytest.mark.parametrize("store_options", [{}, {"store_tp_size": 8}])
+def test_non_mla_dcp_interleave_keys_isolate_from_interleave_one(
+    mla_store_worker_factory, store_options
+):
+    dcp = 4
+    h = BlockHash(b"g" * 32)
+    ranks_i1 = [
+        mla_store_worker_factory(
+            2 * dcp,
+            1,
+            dcp,
+            rank,
+            interleave=1,
+            mla=False,
+            store_options=store_options,
+        )
+        for rank in range(2 * dcp)
+    ]
+    ranks_i16 = [
+        mla_store_worker_factory(
+            2 * dcp,
+            1,
+            dcp,
+            rank,
+            interleave=16,
+            mla=False,
+            store_options=store_options,
+        )
+        for rank in range(2 * dcp)
+    ]
+    ranks_auto = [
+        mla_store_worker_factory(
+            2 * dcp,
+            1,
+            dcp,
+            rank,
+            interleave=None,
+            mla=False,
+            store_options=store_options,
+        )
+        for rank in range(2 * dcp)
+    ]
+
+    keys_i1 = {r.token_dbs[0].store_layout.key_for(0, h) for r in ranks_i1}
+    keys_i16 = {r.token_dbs[0].store_layout.key_for(0, h) for r in ranks_i16}
+    keys_auto = {r.token_dbs[0].store_layout.key_for(0, h) for r in ranks_auto}
+
+    # interleave=1 preserves legacy rank-local key format without @dcp_interleave.
+    assert all("@dcp_interleave:" not in key for key in keys_i1)
+    assert all("@dcp_interleave:16@" in key for key in keys_i16)
+    assert all("@dcp_interleave:128@" in key for key in keys_auto)
+    assert keys_i1.isdisjoint(keys_i16)
+    assert keys_i1.isdisjoint(keys_auto)
+    assert keys_i16.isdisjoint(keys_auto)
+
+    # Lookup probes the exact @dcp_interleave-isolated prefixes across all ranks.
+    expected_auto_prefixes = {key.rsplit("@", 1)[0] for key in keys_auto}
+    rank0 = ranks_auto[0]
+    token_len = 8 * rank0.coord.lcm_block_size
+    hashes = [h] * (token_len // rank0.hash_block_size)
+    rank0.store.batch_is_exist.side_effect = lambda keys: [1] * len(keys)
+    assert rank0.lookup(token_len, hashes) is not None
+    assert {
+        key.rsplit("@", 1)[0] for key in rank0.store.batch_is_exist.call_args.args[0]
+    } == expected_auto_prefixes

@@ -9,7 +9,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import fields, is_dataclass
 from datetime import datetime
@@ -98,14 +98,7 @@ logger = init_logger(__name__)
 
 _MOONCAKE_STORE_AUTO_INTERLEAVE_CONNECTORS = frozenset(
     {
-        "LMCacheMPConnector",
-        "MooncakeConnector",
-        "MooncakePullConnector",
         "MooncakeStoreConnector",
-        "MoRIIOConnector",
-        "NixlConnector",
-        "NixlPullConnector",
-        "OffloadingConnector",
         "SimpleCPUOffloadConnector",
     }
 )
@@ -4066,6 +4059,51 @@ class VllmConfig:
         )
         model.max_model_len = limit + output_slots
 
+    def _mooncake_store_native_dcp_requires_interleave_one(
+        self, kv_cache_groups: Sequence["KVCacheGroup"]
+    ) -> bool:
+        from vllm.v1.core.single_type_kv_cache_manager import get_kv_cache_kind
+        from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+        attention_config = getattr(self, "attention_config", None)
+        default_backend = getattr(attention_config, "backend", None)
+        backend_per_kind = getattr(attention_config, "backend_per_kind", None) or {}
+        has_group_specs = False
+        has_mla = False
+        for group in kv_cache_groups:
+            specs = getattr(group, "kv_cache_specs", None)
+            if not specs:
+                continue
+            has_group_specs = True
+            if not any(isinstance(s, MLAAttentionSpec) for s in specs.values()):
+                continue
+            has_mla = True
+            manager_config = getattr(group, "manager_config", None)
+            backend = (
+                backend_per_kind.get(
+                    get_kv_cache_kind(manager_config, specs.values()),
+                    default_backend,
+                )
+                if manager_config is not None
+                else default_backend
+            )
+            if getattr(backend, "name", backend) == "FLASHINFER_MLA":
+                return True
+        if not has_group_specs:
+            has_mla = bool(
+                getattr(getattr(self, "model_config", None), "use_mla", True)
+            )
+            if has_mla and any(
+                getattr(b, "name", b) == "FLASHINFER_MLA"
+                for b in (default_backend, *backend_per_kind.values())
+            ):
+                return True
+        return (
+            has_mla
+            and self.speculative_config is not None
+            and current_platform.is_rocm()
+        )
+
     def adjust_dcp_kv_cache_interleave_size(
         self, kv_cache_groups: list["KVCacheGroup"]
     ) -> None:
@@ -4075,19 +4113,9 @@ class VllmConfig:
         Called once by the engine core before profiling; workers only assign the
         result via `set_kv_cache_layout`.
         """
-        if not kv_cache_groups:
-            return
-        sharded_groups = [
-            g for g in kv_cache_groups if getattr(g, "dcp_sharded", False)
-        ]
         if (
-            cache_config := getattr(self, "cache_config", None)
-        ) is not None and hasattr(cache_config, "_dcp_sharded_block_sizes"):
-            cache_config._dcp_sharded_block_sizes = tuple(
-                g.block_size for g in sharded_groups
-            )
-        if (
-            self.kv_transfer_config is None
+            not kv_cache_groups
+            or self.kv_transfer_config is None
             or not self.kv_transfer_config.is_kv_transfer_instance
         ):
             return
@@ -4118,23 +4146,38 @@ class VllmConfig:
                 return
             # Recurrent-state groups are not split by DCP and can have block
             # sizes that do not divide the attention block size.
-            if not sharded_groups:
+            kv_cache_groups = [g for g in kv_cache_groups if g.dcp_sharded]
+            if not kv_cache_groups:
                 return
-            kv_cache_groups = sharded_groups
-        elif self.kv_transfer_config.has_connector("MooncakeStoreConnector") and all(
-            child.get("kv_connector") in _MOONCAKE_STORE_AUTO_INTERLEAVE_CONNECTORS
-            and child.get("kv_connector_module_path") is None
-            for child in self.kv_transfer_config._connector_children()
+        elif self.kv_transfer_config.has_connector("NixlPullConnector"):
+            pass
+        elif (
+            self.kv_transfer_config.has_connector("MooncakeStoreConnector")
+            and self.kv_transfer_config.kv_connector_module_path is None
+            and all(
+                child.get("kv_connector") in _MOONCAKE_STORE_AUTO_INTERLEAVE_CONNECTORS
+                and child.get("kv_connector_module_path") is None
+                for child in self.kv_transfer_config._connector_children()
+            )
         ):
+            sharded_groups = [
+                g for g in kv_cache_groups if getattr(g, "dcp_sharded", False)
+            ]
             if (
                 self.parallel_config.dcp_kv_cache_interleave_size > 1
                 or self.parallel_config.cp_kv_cache_interleave_size > 1
                 or not sharded_groups
+                or (
+                    not self.parallel_config.dcp_gather
+                    and self._mooncake_store_native_dcp_requires_interleave_one(
+                        kv_cache_groups
+                    )
+                )
             ):
                 return
             kv_cache_groups = sharded_groups
             use_gcd = True
-        elif not self.kv_transfer_config.has_connector("NixlPullConnector"):
+        else:
             return
         if not self.parallel_config._allow_auto_resolve_cp_interleave_size:
             return
@@ -4159,15 +4202,20 @@ class VllmConfig:
                 local_block_size,
             )
 
-    def validate_block_size(self) -> None:
+    def validate_block_size(
+        self, kv_cache_groups: Sequence["KVCacheGroup"] | None = None
+    ) -> None:
         """Validate block_size against DCP and mamba constraints.
 
         Called after Platform.update_block_size_for_backend() has
         finalised block_size.
         """
-        block_sizes = getattr(self.cache_config, "_dcp_sharded_block_sizes", ()) or (
-            self.cache_config.block_size,
+        sharded_block_sizes = tuple(
+            g.block_size
+            for g in (kv_cache_groups or ())
+            if getattr(g, "dcp_sharded", False)
         )
+        block_sizes = sharded_block_sizes or (self.cache_config.block_size,)
 
         # Runs after adjust_dcp_kv_cache_interleave_size, so an auto-resolved
         # interleave is already the local block size here.
