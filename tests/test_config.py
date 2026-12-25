@@ -696,6 +696,51 @@ _TINY_MLA = dict(
 
 
 @pytest.mark.parametrize(
+    "model_type,model,backend,flag,expected",
+    [
+        ("longcat_flash", "LongcatFlash", "TRITON_MLA", None, False),
+        ("deepseek_v2", "DeepseekV2", "CPU_MLA", None, True),
+        ("deepseek_v4", "DeepseekV4", None, None, True),
+        ("deepseek_v41", "DeepseekV41", None, None, "not whitelisted"),
+        ("deepseek_v41", "DeepseekV4", None, None, "not whitelisted"),
+        ("longcat_flash", "LongcatFlash", "CPU_MLA", None, "not whitelisted"),
+        ("deepseek_v2", "DeepseekV2", "TRITON_MLA", "--dcp-gather", True),
+        ("deepseek_v2", "DeepseekV2", "CPU_MLA", "--no-dcp-gather", "native DCP"),
+        ("longcat_flash", "LongcatFlash", None, "--dcp-gather", "not whitelisted"),
+    ],
+)
+def test_dcp_mode_selection(model_type, model, backend, flag, expected, caplog_vllm):
+    from tests.config_utils import create_test_model_config
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args([flag] if flag else [])
+    config = VllmConfig(attention_config=AttentionConfig(backend=backend))
+    config.model_config = create_test_model_config(
+        dict(model_type=model_type, architectures=[f"{model}ForCausalLM"], **_TINY_MLA),
+        max_model_len=2048,
+    )
+    config.parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        decode_context_parallel_size=2,
+        distributed_executor_backend="mp",
+        dcp_gather=args.dcp_gather,
+    )
+    if isinstance(expected, str):
+        with pytest.raises(ValueError, match=expected):
+            config.resolve_dcp_gather()
+        return
+    assert config.resolve_dcp_gather() is expected
+    assert ("peer transfers" in caplog_vllm.text) == (expected and not flag)
+
+
+def test_dcp_mode_disabled():
+    config = VllmConfig(parallel_config=ParallelConfig(dcp_gather=True))
+    assert config.parallel_config.dcp_gather is False
+
+
+@pytest.mark.parametrize(
     ("model", "cache_dtype", "skip_layers", "draft_dtype", "fp8_prefill", "error"),
     [
         ("dense", "nvfp4", False, None, True, None),

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from functools import cache
+from functools import cache, partial
 from typing import TYPE_CHECKING, NamedTuple, cast
 
 import torch
@@ -15,10 +15,12 @@ from vllm.config.cache import (
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.attention.backend import AttentionBackend, AttentionType
 from vllm.v1.attention.backends.registry import (
+    AttentionBackendEnum,
     MambaAttentionBackendEnum,
 )
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import KVCacheSpecKind
 
 
@@ -108,6 +110,45 @@ def get_attn_spec_kind(
     return KVCacheSpecKind.FULL_ATTENTION
 
 
+def get_dcp_backend(config: "VllmConfig") -> type[AttentionBackend]:
+    """Resolve the decoder backend before attention layers are constructed."""
+    from vllm.config import set_current_vllm_config
+
+    model = config.model_config
+    text = model.hf_text_config
+    backend = config.attention_config.backend
+    # V4 layers select their own backend. Check the shared capability of
+    # each sparse backend family without guessing a platform-specific kernel.
+    if backend in (None, AttentionBackendEnum.FLASHMLA_SPARSE):
+        if text.model_type == "deepseek_v4":
+            from vllm.models.deepseek_v4 import sparse_mla
+
+            return sparse_mla.DeepseekV4SparseMLABackend
+        if text.model_type == "deepseek_v41":
+            from vllm.models.deepseek_v41 import sparse_mla
+
+            return sparse_mla.DeepseekV4SparseMLABackend
+    if backend is not None and not config.attention_config.backend_per_kind:
+        return backend.get_class()
+
+    select = partial(
+        get_attn_backend,
+        model.get_head_size(),
+        model.dtype,
+        config.cache_config.cache_dtype,
+        use_mla=model.use_mla,
+        use_sparse=model.use_mla and hasattr(text, "index_topk"),
+        num_heads=model.get_num_attention_heads(config.parallel_config),
+        has_sliding_window=model.get_sliding_window() is not None,
+    )
+    with set_current_vllm_config(config):
+        try:
+            return select()
+        except ValueError:
+            # The platform filters out non-native backends when DCP is required.
+            return select(skip_dcp_check=True)
+
+
 def get_attn_backend(
     head_size: int,
     dtype: torch.dtype,
@@ -120,6 +161,7 @@ def get_attn_backend(
     attn_type: str | None = None,
     num_heads: int | None = None,
     has_sliding_window: bool = False,
+    skip_dcp_check: bool = False,
 ) -> type[AttentionBackend]:
     """Selects which attention backend to use and lazily imports it."""
     if kv_cache_dtype is not None:
@@ -189,6 +231,9 @@ def get_attn_backend(
             use_sparse and vllm_config.attention_config.hisparse_config is not None
         ),
     )
+
+    if skip_dcp_check:
+        attn_selector_config = attn_selector_config._replace(use_dcp=False)
 
     # A per-KV-group override (keyed by KVCacheSpecKind) takes precedence over
     # the global backend; kinds not present in the map fall back to it.
