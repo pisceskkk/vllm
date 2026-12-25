@@ -1853,6 +1853,8 @@ class VllmConfig:
         # Model hooks derive values from max_model_len, so apply the draft's
         # limit first.
         self._limit_max_model_len_to_draft()
+        explicit_comm = self.parallel_config.dcp_comm_backend
+        explicit_q_replicate = self.parallel_config.dcp_q_replicate
         self.try_verify_and_update_config()
         self._reject_mismatched_float_kv_cache()
         self._resolve_and_verify_engram_config()
@@ -2435,6 +2437,14 @@ class VllmConfig:
 
         self._disable_cudagraphs_for_stock_torch_compile()
         self._validate_model_runner()
+        from vllm.config.dcp import resolve_dcp_mode
+
+        mode = resolve_dcp_mode(
+            self,
+            explicit_comm=explicit_comm,
+            explicit_q_replicate=explicit_q_replicate,
+        )
+        self.parallel_config.dcp_gather = mode == "gather"
         self._resolve_extensible_kv_cache()
 
         self._validate_profiler_config()
@@ -4060,6 +4070,11 @@ class VllmConfig:
         Called once by the engine core before profiling; workers only assign the
         result via `set_kv_cache_layout`.
         """
+        if self.parallel_config.dcp_gather:
+            from vllm.config.dcp import validate_gather_interleave
+
+            validate_gather_interleave(self, kv_cache_groups)
+            return
         if (
             not kv_cache_groups
             or self.kv_transfer_config is None
@@ -4124,9 +4139,12 @@ class VllmConfig:
         """
         block_size = self.cache_config.block_size
 
-        # Runs after adjust_dcp_kv_cache_interleave_size, so an auto-resolved NIXL
-        # interleave is already the local block size here.
-        if self.parallel_config.decode_context_parallel_size > 1:
+        # Gather validates each sharded group separately. Replicated groups
+        # can lower the global block size below the sharded page size.
+        if (
+            self.parallel_config.decode_context_parallel_size > 1
+            and not self.parallel_config.dcp_gather
+        ):
             assert (
                 self.parallel_config.cp_kv_cache_interleave_size <= block_size
                 and block_size % self.parallel_config.cp_kv_cache_interleave_size == 0

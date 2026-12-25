@@ -150,14 +150,16 @@ vLLM's general DCP merge path provides two collective families—configured acro
 
 ### Gather-Based DCP (`--dcp-gather`)
 
-Sharded attention needs DCP support in every attention backend the model uses. `--dcp-gather` runs DCP for MLA models without it: the KV cache keeps the sharded layout above with a block-sized interleave ($I = B$, so rank $r$ stores page $r$ of every Virtual Block) and capacity still scales with `DCP`, but attention runs as if `DCP = 1` on a scratch cache that holds every rank's pages.
+Before worker initialization, `--dcp-policy auto` prefers native sharded attention. When native attention cannot run, vLLM checks whether the decoder brackets all KV accesses for each layer and whether its attention backend can run with unsharded KV. These checks include the platform, PCP and KV transfer configuration. A failed startup check never changes the mode after weight sharding.
+
+In gather mode the KV cache retains a block-sized interleave ($I = B$), so rank $r$ stores page $r$ of every Virtual Block. Attention runs as if `DCP = 1` on scratch space that holds every rank's pages.
 
 - **Symmetric-memory KV cache.** Each rank allocates its KV cache from symmetric memory, so its peers can read it directly over NVLink.
 - **Layer-ahead pull.** Before each layer's attention, a side stream copies the batch's pages from every rank into that layer's scratch cache, overlapped with the previous layer's output projection and MoE. Only blocks holding already-computed tokens are pulled; the step's new tokens are written by the layer before it reads them.
 - **Write-back.** After the layer's last KV access, the side stream copies the pages this rank owns among the step's new blocks back to its own cache. A layer marks those accesses with `acquire` and `release` calls on the gather runtime; attention backends are unchanged.
 - **Kernel blocks.** Block tables keep the scheduler's Virtual Blocks but hold kernel blocks `blk_id × DCP + r`, so attention addresses the scratch cache directly with the physical block size $B$.
 
-The scratch caches take one scratch page per rank, block and distinct cache shape out of the KV budget; caches that stay replicated, such as sliding windows, need none. Because acquire and release run eagerly between graph pieces, full CUDA graphs fall back to `PIECEWISE`. DeepSeek-V4, which has no native DCP, always runs DCP this way.
+Scratch space costs one page per rank, block and distinct cache shape. Replicated caches such as sliding windows need no scratch space. Acquire and release run eagerly between graph pieces, so full CUDA graphs fall back to `PIECEWISE`. DeepSeek-V4 uses this path for compressed caches. DeepSeek-V4.1 manages its own cache accesses and requires `DCP = 1`. LongCat's two attention modules per layer support only the native path.
 
 ## Combining PCP and DCP
 

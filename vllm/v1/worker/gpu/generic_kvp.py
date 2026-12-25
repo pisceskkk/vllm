@@ -217,9 +217,50 @@ class GenericKVP:
         group = torch.distributed.new_group(
             list(range(first, first + _size)), use_local_synchronization=True
         )
-        # The KV caches are views into one allocation, at the same offsets on
-        # every rank.
-        self.handle = symm_mem.rendezvous(next(iter(kv_caches.values())), group)
+        from vllm.distributed.device_communicators.nvlink_fabric import (
+            SymmetricMemoryTopology,
+            get_symmetric_memory_topology,
+        )
+        from vllm.platforms import current_platform
+
+        dist = torch.distributed
+        if group == dist.GroupMember.NON_GROUP_MEMBER:
+            raise RuntimeError("DCP gather rank is outside its storage group")
+        ranks = dist.get_process_group_ranks(group) if group is not None else []
+        if ranks:
+            # Topology discovery needs a CPU group with the same membership.
+            cpu_group = dist.new_group(
+                ranks, backend="gloo", use_local_synchronization=True
+            )
+            assert isinstance(cpu_group, dist.ProcessGroup)
+            try:
+                topology = get_symmetric_memory_topology(cpu_group)
+                connected = topology == SymmetricMemoryTopology.CROSS_NODE_NVLINK
+                if topology == SymmetricMemoryTopology.INTRA_NODE:
+                    devices = [0] * len(ranks)
+                    physical_id = (
+                        current_platform.visible_device_id_to_physical_device_id(
+                            torch.accelerator.current_device_index()
+                        )
+                    )
+                    dist.all_gather_object(devices, physical_id, group=cpu_group)
+                    connected = len(set(devices)) == len(ranks) and (
+                        current_platform.is_fully_connected(devices)
+                    )
+                if not connected:
+                    raise ValueError(
+                        f"DCP gather ranks {ranks} need NVLink peer access"
+                    )
+            finally:
+                dist.destroy_process_group(cpu_group)
+        try:
+            self.handle = symm_mem.rendezvous(next(iter(kv_caches.values())), group)
+            if self.handle is None or not all(self.handle.buffer_ptrs):
+                raise RuntimeError("Missing peer mappings for the KV cache")
+        except RuntimeError as error:
+            raise RuntimeError(
+                f"DCP gather symmetric memory rendezvous failed for ranks {ranks}"
+            ) from error
         bases = torch.tensor(self.handle.buffer_ptrs, dtype=torch.int64)
         scratch: dict[tuple[Any, ...], torch.Tensor] = {}
         # Bound on first use, after KV-block zeroing captured the KV caches.

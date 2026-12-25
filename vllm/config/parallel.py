@@ -46,6 +46,7 @@ DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
 EPLBPolicyOption = Literal["default", "lpt_2d"]
 DCPCommBackend = Literal["ag_rs", "a2a", "flashinfer_a2a_fused"]
+DCPPolicy = Literal["auto", "native", "gather"]
 DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
 EPLBCommunicatorBackend = Literal[
     "torch_nccl", "torch_gloo", "torch_xccl", "nixl", "pynccl", "symm_mem"
@@ -606,9 +607,13 @@ class ParallelConfig:
     attention kernels and KV cache layout support groups spanning whole KV
     heads can declare `supports_multi_kv_head_dcp = True` on the model class."""
 
-    dcp_gather: bool = False
-    """Run DCP by gathering each layer's KV shards into a replicated scratch
-    cache, for MLA attention that cannot run DCP natively."""
+    dcp_policy: DCPPolicy = "auto"
+    """Prefer native sharded attention and fall back to gathering KV pages
+    on supported models (auto), or require native or gather execution."""
+
+    dcp_gather: bool | None = None
+    """Force gather (--dcp-gather) or native execution (--no-dcp-gather).
+    VllmConfig resolves this to whether attention uses gathered KV pages."""
 
     dcp_kv_cache_interleave_size: int = 1
     """
@@ -1292,6 +1297,7 @@ class ParallelConfig:
             "numa_bind_cpus",
             "assigned_physical_gpu_ids",
             "assigned_visible_device_ids",
+            "dcp_policy",  # Only the resolved dcp_gather affects execution.
         }
 
         return get_compile_factors(self, ignored_factors)

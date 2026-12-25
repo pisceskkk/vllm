@@ -917,6 +917,47 @@ def _check_sm100_query_prequantization(model: torch.nn.Module) -> None:
             assert layer.impl.requires_unquantized_query
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="KV gather requires CUDA")
+@multi_gpu_test(num_gpus=2)
+@create_new_process_for_each_test()
+def test_dcp_gather_matches_tp(vllm_runner):
+    devices = [
+        current_platform.visible_device_id_to_physical_device_id(i) for i in range(2)
+    ]
+    if not current_platform.is_fully_connected(devices):
+        pytest.skip("KV gather requires NVLink peer access")
+    prefix = "The quick brown fox jumps over the lazy dog. " * 10
+    outputs = []
+    for size in (1, 2):
+        with vllm_runner(
+            "vllm/tiny-random-DeepseekV2ForCausalLM",
+            revision="c0146ef3550ef77c6520211184cf41184b92346a",
+            tensor_parallel_size=2,
+            decode_context_parallel_size=size,
+            dcp_gather=True,
+            enable_extensible_kv_cache=size == 1,
+            distributed_executor_backend="mp",
+            enforce_eager=True,
+            dtype="bfloat16",
+            max_model_len=512,
+            max_num_seqs=2,
+            max_num_batched_tokens=64,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=True,
+        ) as model:
+            model.generate_greedy([prefix], max_tokens=1)
+            outputs.append(
+                model.generate_greedy_logprobs(
+                    [prefix + "Once", prefix + "Another story. " * 40],
+                    max_tokens=8,
+                    num_logprobs=5,
+                )
+            )
+    check_logprobs_close(
+        outputs_0_lst=outputs[0], outputs_1_lst=outputs[1], name_0="tp", name_1="gather"
+    )
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="FlashInfer requires CUDA")
 @pytest.mark.usefixtures("enable_pickle")
 @create_new_process_for_each_test()
