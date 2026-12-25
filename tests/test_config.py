@@ -683,6 +683,277 @@ def test_nvfp4_ds_mla_accepts_decode_context_parallelism(dcp_size):
     )
 
 
+@pytest.mark.parametrize("requested", [None, False, True])
+def test_dcp_disabled_before_extensible_kv_cache(monkeypatch, requested):
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    config = VllmConfig(
+        parallel_config=ParallelConfig(dcp_gather=True),
+        cache_config=CacheConfig(enable_extensible_kv_cache=requested),
+    )
+    assert config.parallel_config.dcp_gather is False
+    assert config.cache_config.enable_extensible_kv_cache is (requested is not False)
+    native = VllmConfig(parallel_config=ParallelConfig(dcp_policy="native"))
+    assert hash_config(config.parallel_config) == hash_config(native.parallel_config)
+
+
+@pytest.mark.parametrize(("policy", "legacy"), [("native", True), ("gather", False)])
+def test_dcp_policy_conflicts_even_when_disabled(policy, legacy):
+    with pytest.raises(ValueError, match="conflicts with --dcp-policy"):
+        VllmConfig(parallel_config=ParallelConfig(dcp_policy=policy, dcp_gather=legacy))
+
+
+def test_dcp_unknown_policy():
+    with pytest.raises(ValueError, match="dcp_policy"):
+        ParallelConfig(dcp_policy="unknown")
+
+
+def _dcp_config(model, **options):
+    # Exercise selection independently of the host's CPU runner restrictions.
+    config = VllmConfig()
+    config.model_config = model
+    config.parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        decode_context_parallel_size=2,
+        distributed_executor_backend="mp",
+        **options,
+    )
+    return config
+
+
+def _resolve_dcp(config):
+    from vllm.config.dcp import resolve_dcp_mode
+
+    return resolve_dcp_mode(
+        config,
+        explicit_comm=config.parallel_config.dcp_comm_backend,
+        explicit_q_replicate=config.parallel_config.dcp_q_replicate,
+    )
+
+
+def test_dcp_native_without_gather_protocol():
+    from tests.config_utils import create_test_model_config
+
+    config = _dcp_config(
+        create_test_model_config(hf_overrides={"num_key_value_heads": 1})
+    )
+    config.model_config.verify_with_parallel_config(config.parallel_config)
+    assert _resolve_dcp(config) == "native"
+    config.parallel_config.dcp_policy = "gather"
+    with pytest.raises(ValueError, match="no supported KV gather protocol"):
+        _resolve_dcp(config)
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_dcp_gather_needs_matching_mla_protocol(sparse, monkeypatch):
+    from tests.config_utils import create_test_model_config
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    hf = dict(_TINY_MLA, model_type="deepseek_v2", max_position_embeddings=2048)
+    if sparse:
+        hf.update(index_topk=2048, index_head_dim=128)
+    hf["architectures"] = [
+        "DeepseekV32ForCausalLM" if sparse else "DeepseekV2ForCausalLM"
+    ]
+    config = _dcp_config(create_test_model_config(hf), dcp_policy="gather")
+    with pytest.raises(ValueError, match="requires CUDA"):
+        _resolve_dcp(config)
+    config.model_config.hf_text_config.sliding_window = 128
+    with pytest.raises(ValueError, match="no supported KV gather protocol"):
+        _resolve_dcp(config)
+
+
+@pytest.mark.parametrize("policy", ["auto", "native", "gather"])
+@pytest.mark.parametrize(
+    "arch", ["DeepseekV41ForCausalLM", "DeepseekV4ForConditionalGeneration"]
+)
+def test_dcp_self_managed_cache(policy, arch):
+    from tests.config_utils import create_test_model_config
+
+    # The CPU vision stub cannot run generation. Inspect the same text config
+    # through the draft runner, which does not require generation methods.
+    model = create_test_model_config(
+        {
+            "architectures": [arch],
+            "model_type": "deepseek_v41",
+            "text_config": dict(_TINY_MLA, head_dim=512, max_position_embeddings=2048),
+        },
+        runner="draft",
+    )
+    assert model.architecture == arch
+    with pytest.raises(ValueError, match="DeepSeek-V4.1"):
+        _resolve_dcp(_dcp_config(model, dcp_policy=policy))
+
+
+@pytest.mark.parametrize(
+    "arch", ["LongcatFlashForCausalLM", "LongcatFlashNgramForCausalLM"]
+)
+def test_dcp_two_attention_modules_per_layer(arch):
+    from tests.config_utils import create_test_model_config
+
+    model = create_test_model_config(
+        dict(
+            _TINY_MLA,
+            architectures=[arch],
+            model_type="longcat_flash",
+            num_layers=1,
+            max_position_embeddings=2048,
+        )
+    )
+    assert model.use_mla
+    assert _resolve_dcp(_dcp_config(model)) == "native"
+    with pytest.raises(ValueError, match="no supported KV gather protocol"):
+        _resolve_dcp(_dcp_config(model, dcp_gather=True))
+
+
+@pytest.fixture
+def dcp_v4():
+    from transformers import DeepseekV4Config
+
+    from tests.config_utils import create_test_model_config
+
+    return _dcp_config(
+        create_test_model_config(
+            DeepseekV4Config(architectures=["DeepseekV4ForCausalLM"]), dtype="bfloat16"
+        )
+    )
+
+
+@pytest.fixture
+def cuda_dcp_v4(dcp_v4, monkeypatch):
+    import vllm.triton_utils
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "uses_standalone_cpu_model_runner", lambda: False
+    )
+    monkeypatch.setattr(
+        current_platform,
+        "get_device_capability",
+        lambda device_id=0: DeviceCapability(9, 0),
+    )
+    monkeypatch.setattr(vllm.triton_utils, "HAS_TRITON", True)
+    dcp_v4.parallel_config.worker_cls = "vllm.v1.worker.gpu_worker.Worker"
+    return dcp_v4
+
+
+def test_dcp_auto_gather(cuda_dcp_v4, caplog_vllm):
+    config = cuda_dcp_v4
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        resolved = VllmConfig(
+            model_config=config.model_config, parallel_config=config.parallel_config
+        )
+        assert resolved.parallel_config.dcp_gather is True
+        assert resolved.cache_config.enable_extensible_kv_cache is False
+        assert _resolve_dcp(config) == "gather"
+    assert caplog_vllm.text.count("Per-layer peer transfers and scratch memory") == 1
+    assert resolved.parallel_config.decode_context_parallel_size == 2
+    assert resolved.with_hf_config(
+        config.model_config.hf_config
+    ).parallel_config.dcp_gather
+
+
+def test_dcp_explicit_gather_excludes_extensible_cache(cuda_dcp_v4):
+    cuda_dcp_v4.parallel_config.dcp_policy = "gather"
+    with pytest.raises(ValueError, match="symmetric memory"):
+        VllmConfig(
+            model_config=cuda_dcp_v4.model_config,
+            parallel_config=cuda_dcp_v4.parallel_config,
+            cache_config=CacheConfig(enable_extensible_kv_cache=True),
+        )
+
+
+def test_dcp_v4_rejects_ignored_backends(cuda_dcp_v4):
+    cuda_dcp_v4.attention_config = AttentionConfig(backend="FLASH_ATTN")
+    with pytest.raises(ValueError, match="FLASH_ATTN"):
+        _resolve_dcp(cuda_dcp_v4)
+    cuda_dcp_v4.attention_config = AttentionConfig(
+        backend_per_kind={"mla_attention": "TRITON_MLA"}
+    )
+    with pytest.raises(ValueError, match="backend_per_kind"):
+        _resolve_dcp(cuda_dcp_v4)
+
+
+def test_dcp_v4_rejects_native_and_unsupported_platform(dcp_v4, monkeypatch):
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    dcp_v4.parallel_config.dcp_gather = False
+    with pytest.raises(ValueError, match="Native DCP unavailable"):
+        _resolve_dcp(dcp_v4)
+    dcp_v4.parallel_config.dcp_gather = None
+    with pytest.raises(ValueError, match="Native DCP unavailable.*requires CUDA"):
+        _resolve_dcp(dcp_v4)
+
+
+@pytest.mark.parametrize(
+    ("option", "value", "reason"),
+    [
+        ("prefill_context_parallel_size", 2, "PCP"),
+        ("distributed_executor_backend", "uni", "mp or ray"),
+        ("worker_cls", "custom", "GPU worker"),
+        ("enable_dbo", True, "ubatching"),
+        ("enable_elastic_ep", True, "elastic EP"),
+        ("dcp_q_replicate", True, "dcp-q-replicate"),
+        ("dcp_comm_backend", "a2a", "dcp-comm-backend"),
+    ],
+)
+def test_dcp_gather_rejects_incompatible_options(dcp_v4, option, value, reason):
+    setattr(dcp_v4.parallel_config, option, value)
+    with pytest.raises(ValueError, match=reason):
+        _resolve_dcp(dcp_v4)
+
+
+def test_dcp_gather_rejects_unverified_transfer_and_draft(dcp_v4):
+    dcp_v4.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "NixlConnector"},
+                {"kv_connector": "MooncakeConnector"},
+            ]
+        },
+    )
+    with pytest.raises(ValueError, match="NIXL pull"):
+        _resolve_dcp(dcp_v4)
+    dcp_v4.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlPullConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={"custom_mem_pool": True},
+    )
+    with pytest.raises(ValueError, match="memory pool"):
+        _resolve_dcp(dcp_v4)
+    dcp_v4.kv_transfer_config = None
+    dcp_v4.speculative_config = SpeculativeConfig(
+        method="ngram",
+        num_speculative_tokens=2,
+        target_model_config=dcp_v4.model_config,
+        target_parallel_config=dcp_v4.parallel_config,
+    )
+    with pytest.raises(ValueError, match="KV producer"):
+        _resolve_dcp(dcp_v4)
+
+
+def test_dcp_gather_requires_whole_pages(dcp_v4):
+    group = KVCacheGroup(
+        kv_cache_specs={
+            "layer.0": AttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=128, dtype=torch.float16
+            )
+        },
+        manager_config=FullAttentionManager.config(),
+        block_size=16,
+        dcp_sharded=True,
+    )
+    pc = dcp_v4.parallel_config
+    pc.dcp_gather = True
+    pc.cp_kv_cache_interleave_size = 8
+    with pytest.raises(ValueError, match="local KV page"):
+        dcp_v4.adjust_dcp_kv_cache_interleave_size([group])
+    pc.cp_kv_cache_interleave_size = 1
+    dcp_v4.adjust_dcp_kv_cache_interleave_size([group])
+    assert pc.cp_kv_cache_interleave_size == 16
+
+
 _TINY_MLA = dict(
     vocab_size=1024,
     hidden_size=256,

@@ -143,7 +143,9 @@ Use combined mode on a supported sparse MLA model when you need faster long-prom
 
 ### Gather-based DCP
 
-`--dcp-gather` keeps DCP's sharded KV cache but runs attention as if `DCP = 1`: before each layer, every rank pulls the batch's KV pages from its peers into a scratch cache over symmetric memory, overlapped with the previous layer's compute, and writes its own new pages back afterward. Use it on MLA models whose attention backend does not support DCP, or to combine PCP and DCP where native combined mode is not available. DeepSeek-V4 enables it automatically when `DCP > 1`.
+With `DCP > 1`, `--dcp-policy auto` prefers native sharded attention. If it is unavailable, vLLM warns and gathers KV pages only on supported deployments of DeepSeek-V2, V3, V3.2, V4 and GLM DSA. Each rank pulls the batch's pages into scratch memory before attention and writes back its new pages afterward. Transfers can increase latency and reduce throughput.
+
+Use `--dcp-policy native` to prohibit fallback or `--dcp-policy gather` to require gather. Unsupported requests fail at startup. At `DCP = 1` both modes are inactive and the extensible KV cache remains available.
 
 ```bash
 vllm serve zai-org/GLM-5.2-FP8 \
@@ -154,7 +156,7 @@ vllm serve zai-org/GLM-5.2-FP8 \
     --enable-expert-parallel
 ```
 
-Each GPU stores `1 / DCP` of the KV cache, minus one scratch page per DCP rank for each distinct KV cache shape. Gather-based DCP requires an MLA model on NVLink-connected GPUs and does not support microbatching, elastic EP, sleep mode, single-process executors, or a KV connector's memory pool. Speculative decoding is limited to single-module MTP on disaggregated prefill (KV producer) instances. Full CUDA graphs fall back to `PIECEWISE`.
+Gather requires CUDA, NVLink peer access within each DCP group and the `mp` or `ray` executor. Leave the interleave unset so it matches each local KV page. Gather reserves scratch memory, converts full CUDA graphs to `PIECEWISE` and excludes microbatching, elastic EP, sleep mode and extensible or host-pinned KV. Supported connectors are NIXL pull and MooncakeStore. Speculative decoding is limited to compatible drafts on disaggregated prefill producers.
 
 ## CLI options
 
@@ -166,11 +168,12 @@ The flags below control context-parallel sizing, KV interleaving, and DCP commun
 | `--decode-context-parallel-size` | `-dcp` | `1` | Number of existing GPUs that shard each request's KV cache during decode. Adds no GPUs. |
 | `--cp-kv-cache-interleave-size` | — | `1` (auto for NIXL pull / MoRIIO when omitted) | Number of consecutive tokens assigned to one DCP GPU before moving to the next. Must evenly divide the KV block size. Use `1` for even load on short sequences; larger values up to the block size can simplify KV transfers. |
 | `--dcp-comm-backend` | — | Model default (`ag_rs` for most models) | Backend used to merge partial DCP attention outputs: `ag_rs` (general default; **required** for combined PCP + DCP), `a2a` (DCP-only alternative worth benchmarking), or `flashinfer_a2a_fused` (fused option for DCP-only MLA on CUDA with FlashInfer >= 0.7.6 within one NVLink domain). |
-| `--dcp-gather` | — | `false` | Run DCP for MLA models whose attention backends lack DCP support: each layer gathers the KV shards into a scratch cache over symmetric memory and attends as if `DCP = 1`. KV capacity still scales with `DCP`. See [Gather-based DCP](#gather-based-dcp). |
+| `--dcp-policy` | — | `auto` | Prefer native attention or require `native` or `gather`. See [Gather-based DCP](#gather-based-dcp). |
+| `--dcp-gather` / `--no-dcp-gather` | — | unset | Force `gather` or `native`, respectively. Conflicting policy and flag settings are errors. |
 | `--dcp-q-replicate` | — | Model default (`false` for most models) | DCP-only (`PCP = 1`) MLA option that replicates query projection weights across each DCP group to skip one GPU communication step, trading extra memory and compute for lower latency. |
 
 !!! warning "Deprecated `--dcp-kv-cache-interleave-size` flag"
-    Use `--cp-kv-cache-interleave-size` instead. The legacy `--dcp-kv-cache-interleave-size` option is deprecated and has **no effect** in standard serving without a KV connector. Remove it from launch scripts before setting `--cp-kv-cache-interleave-size`.
+    Use `--cp-kv-cache-interleave-size` instead. Remove the deprecated option before setting the new flag. Gather checks both spellings against the local page size.
 
     For disaggregated serving with NIXL pull or MoRIIO, omit `--cp-kv-cache-interleave-size` so vLLM selects a compatible value automatically. Passing any explicit value—including `1`—disables automatic selection.
 

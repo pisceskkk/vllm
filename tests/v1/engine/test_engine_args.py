@@ -853,3 +853,16 @@ def test_extensible_kv_cache_connector_needs_block_compact_layout():
     assert layout.name == "LBNHC"
     with pytest.raises(ValueError, match="block-compact"):
         resolve_kv_cache_layout(make_config(), [["LHBNC"]])
+
+
+def test_dcp_policy_cli():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = EngineArgs.from_cli_args(parser.parse_args([]))
+    assert (args.dcp_policy, args.dcp_gather) == ("auto", None)
+    for flag, value in (("--dcp-gather", True), ("--no-dcp-gather", False)):
+        assert EngineArgs.from_cli_args(parser.parse_args([flag])).dcp_gather is value
+    for policy in ("auto", "native", "gather"):
+        args = EngineArgs.from_cli_args(parser.parse_args(["--dcp-policy", policy]))
+        assert (args.dcp_policy, args.dcp_gather) == (policy, None)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--dcp-policy", "unknown"])
