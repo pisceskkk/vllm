@@ -49,7 +49,7 @@ def check_attention_cp_compatibility(
                         "Set -cc.cudagraph_mode=NONE."
                     )
             layer_impl = getattr(layer, "impl", None)
-            if layer_impl is None:
+            if dcp_size == 1 or layer_impl is None:
                 continue
             if not check_pcp and layer_impl.dcp_world_size == 1:
                 continue
@@ -58,14 +58,13 @@ def check_attention_cp_compatibility(
                     "MTP with cp_kv_cache_interleave_size > 1 is not "
                     f"supported in {layer_impl.__class__.__name__}."
                 )
-            if dcp_size > 1:
-                assert layer_impl.need_to_return_lse_for_decode, (
-                    "Decode Context Parallelism (DCP) requires attention "
-                    "implementations to return the softmax LSE during decode, "
-                    f"but {layer_impl.__class__.__name__} does not. "
-                    "Try a different backend by setting "
-                    "--attention-backend or disable DCP."
-                )
+            assert layer_impl.need_to_return_lse_for_decode, (
+                "Decode Context Parallelism (DCP) requires attention "
+                "implementations to return the softmax LSE during decode, "
+                f"but {layer_impl.__class__.__name__} does not. "
+                "Try a different backend by setting "
+                "--attention-backend or disable DCP."
+            )
 
 
 def prepare_dcp_local_seq_lens(

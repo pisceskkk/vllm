@@ -5022,6 +5022,7 @@ def _make_bare_worker(
     worker._kv_cache_groups = [group]
     worker.pcp_size = 1
     worker.dcp_size = 1
+    worker.generic_kvp = False
     worker.hash_block_size = block_size
     worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
         worker._kv_cache_groups,
@@ -7097,6 +7098,7 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
         window=512,
         layout="LBNHC",
         interleave=1,
+        gather=False,
         store_options=None,
         register=False,
         window_sharded=False,
@@ -7156,14 +7158,6 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
             ),
             cache_config=cache_config,
             device_config=DeviceConfig("cpu"),
-            parallel_config=ParallelConfig(
-                tensor_parallel_size=tp,
-                prefill_context_parallel_size=pcp,
-                decode_context_parallel_size=dcp,
-                cp_kv_cache_interleave_size=interleave,
-                rank=rank,
-                distributed_executor_backend="mp",
-            ),
             kv_transfer_config=KVTransferConfig(
                 kv_connector="MooncakeStoreConnector",
                 kv_role="kv_both",
@@ -7172,6 +7166,16 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
                     **(store_options or {}),
                 },
             ),
+        )
+        # Exercise the connector topology independently of CPU runner support.
+        config.parallel_config = ParallelConfig(
+            tensor_parallel_size=tp,
+            prefill_context_parallel_size=pcp,
+            decode_context_parallel_size=dcp,
+            dcp_gather=gather,
+            cp_kv_cache_interleave_size=interleave,
+            rank=rank,
+            distributed_executor_backend="mp",
         )
         full = MLAAttentionSpec(
             block_size=128, num_kv_heads=1, head_size=36, dtype=torch.uint8
@@ -7229,6 +7233,28 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
         if item.lookup_server is not None:
             item.lookup_server.close()
             item.lookup_server.ctx.term()
+
+
+def test_gather_mla_put_striping_covers_every_shard(mla_store_worker_factory):
+    writers = Counter()
+    for rank in range(8):
+        w = mla_store_worker_factory(2, 4, 4, rank, gather=True, register=True)
+        stride, phase = w.kv_send_thread._put_stride_and_phase(0)
+        assert stride == 2
+        writers[w.token_dbs[0].metadata.dcp_rank, phase] += 1
+    assert writers == Counter(
+        (shard, phase) for shard in range(4) for phase in range(2)
+    )
+
+
+def test_gather_mla_keys_match_native_page_interleave(mla_store_worker_factory):
+    def key(**kwargs):
+        w = mla_store_worker_factory(2, 4, 4, 0, **kwargs)
+        return w.token_dbs[0].store_layout.key_for(0, BlockHash(b"h" * 32))
+
+    gathered = key(gather=True)
+    assert gathered != key(interleave=1)
+    assert gathered == key(interleave=128)
 
 
 @pytest.mark.parametrize("dcp", [4, 8])

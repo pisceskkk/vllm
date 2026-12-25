@@ -564,15 +564,25 @@ def test_compressed_slot_mapping_dcp_uses_rank_local_state_positions():
         assert compressed.tolist() == expected.tolist()
 
 
-def test_index_conversion_warmup_uses_physical_block_stride():
-    config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=None),
-        cache_config=SimpleNamespace(block_size=64),
-        model_config=SimpleNamespace(
-            max_model_len=1024,
-            hf_text_config=SimpleNamespace(index_topk=2048),
-        ),
-        parallel_config=ParallelConfig(),
+# Triton represents the unsharded ten-column stride by 2, the generic integer.
+@pytest.mark.parametrize("gather, stride", [(False, 2), (True, 16)])
+def test_index_conversion_warmup_uses_physical_block_stride(
+    monkeypatch, gather, stride
+):
+    from tests.config_utils import create_test_vllm_config
+    from vllm.triton_utils import triton
+    from vllm.utils.math_utils import next_power_of_2
+
+    if not hasattr(triton, "next_power_of_2"):
+        monkeypatch.setattr(triton, "next_power_of_2", next_power_of_2, raising=False)
+    config = create_test_vllm_config(model_config_kwargs={"max_model_len": 513})
+    config.model_config.hf_text_config.index_topk = 2048
+    config.cache_config.block_size = 64
+    config.parallel_config = ParallelConfig(
+        tensor_parallel_size=4,
+        decode_context_parallel_size=4 if gather else 1,
+        dcp_gather=gather,
+        distributed_executor_backend="mp",
     )
 
     keys = ConvertReqIndexToGlobalIndexKernel().get_warmup_keys(
@@ -580,6 +590,7 @@ def test_index_conversion_warmup_uses_physical_block_stride():
         block_stride_rows=4096,
     )
     assert {key.block_stride_rows for key in keys} == {4096}
+    assert {key.block_table_stride for key in keys} == {stride}
 
 
 def test_zero_token_pcp_rank_participates_in_compressed_mapping_gather(monkeypatch):
