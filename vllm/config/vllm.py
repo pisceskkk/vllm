@@ -4065,11 +4065,14 @@ class VllmConfig:
         mla_spec: "MLAAttentionSpec | None",
         has_sliding_window: bool = False,
     ) -> bool:
-        if current_platform.is_rocm() or (
+        is_cuda = current_platform.is_cuda()
+        if current_platform.is_rocm():
+            return False
+        if (
             type(current_platform).__name__ == "NonNvmlCudaPlatform"
             and not torch.cuda.is_initialized()
         ):
-            return False
+            return True
         from vllm.v1.attention.backend import AttentionType
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
         from vllm.v1.attention.selector import AttentionSelectorConfig
@@ -4146,7 +4149,9 @@ class VllmConfig:
                     cast(Any, None), selector_config, num_heads=num_heads
                 )
         except Exception:
-            return False
+            return is_cuda
+        if not backend_cls:
+            return is_cuda
         return backend_cls == AttentionBackendEnum.FLASHINFER_MLA.get_path()
 
     def _mooncake_store_native_dcp_requires_interleave_one(

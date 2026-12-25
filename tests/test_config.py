@@ -1252,18 +1252,23 @@ def test_mooncake_store_dcp_interleave_native_mla_backend_guards(
 
 
 @pytest.mark.parametrize(
-    ("resolved_backend", "dcp_gather", "expected"),
+    ("is_cuda", "non_nvml", "resolved_backend", "dcp_gather", "expected"),
     [
-        ("FLASHINFER_MLA", False, 1),
-        ("FLASHINFER_MLA", True, 64),
-        ("FLASH_ATTN_MLA", False, 64),
-        ("CUTLASS_MLA", False, 64),
-        ("TRITON_MLA", False, 64),
-        ("ERROR", False, 64),
+        (True, False, "FLASHINFER_MLA", False, 1),
+        (True, False, "FLASHINFER_MLA", True, 64),
+        (True, False, "FLASH_ATTN_MLA", False, 64),
+        (True, False, "CUTLASS_MLA", False, 64),
+        (True, False, "TRITON_MLA", False, 64),
+        (True, False, "ERROR", False, 1),
+        (True, False, "EMPTY", False, 1),
+        (True, True, "FLASH_ATTN_MLA", False, 1),
+        (True, True, "FLASH_ATTN_MLA", True, 64),
+        (False, False, "EMPTY", False, 64),
+        (False, False, "ERROR", False, 64),
     ],
 )
 def test_mooncake_store_dcp_interleave_auto_resolved_mla_backend(
-    monkeypatch, resolved_backend, dcp_gather, expected
+    monkeypatch, is_cuda, non_nvml, resolved_backend, dcp_gather, expected
 ):
     seen_selectors = []
 
@@ -1273,13 +1278,10 @@ def test_mooncake_store_dcp_interleave_auto_resolved_mla_backend(
         seen_selectors.append((selected_backend, attn_selector_config))
         if resolved_backend == "ERROR":
             raise RuntimeError("no visible GPU on coordinator")
+        if resolved_backend == "EMPTY":
+            return ""
         return AttentionBackendEnum[resolved_backend].get_path()
 
-    monkeypatch.setattr("vllm.config.vllm.current_platform.is_rocm", lambda: False)
-    monkeypatch.setattr(
-        "vllm.config.vllm.current_platform.get_attn_backend_cls",
-        _fake_get_attn_backend_cls,
-    )
     config = VllmConfig(
         attention_config=AttentionConfig(backend=None),
         cache_config=CacheConfig(enable_extensible_kv_cache=False),
@@ -1295,11 +1297,34 @@ def test_mooncake_store_dcp_interleave_auto_resolved_mla_backend(
             kv_role="kv_both",
         ),
     )
+    if non_nvml:
+        non_nvml_platform = type(
+            "NonNvmlCudaPlatform",
+            (),
+            {
+                "is_cuda": lambda self: True,
+                "is_rocm": lambda self: False,
+                "get_attn_backend_cls": staticmethod(_fake_get_attn_backend_cls),
+            },
+        )()
+        monkeypatch.setattr("vllm.config.vllm.current_platform", non_nvml_platform)
+        monkeypatch.setattr("torch.cuda.is_initialized", lambda: False)
+    else:
+        monkeypatch.setattr(
+            "vllm.config.vllm.current_platform.is_cuda", lambda: is_cuda
+        )
+        monkeypatch.setattr("vllm.config.vllm.current_platform.is_rocm", lambda: False)
+        monkeypatch.setattr(
+            "vllm.config.vllm.current_platform.get_attn_backend_cls",
+            _fake_get_attn_backend_cls,
+        )
     groups = [_make_sharded_mla_group(64)]
     config.adjust_dcp_kv_cache_interleave_size(groups)
 
     assert config.parallel_config.cp_kv_cache_interleave_size == expected
-    if not dcp_gather:
+    if dcp_gather or non_nvml:
+        assert not seen_selectors
+    else:
         assert len(seen_selectors) == 1
         selected_backend, selector_cfg = seen_selectors[0]
         assert selected_backend is None
