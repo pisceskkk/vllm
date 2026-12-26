@@ -199,7 +199,7 @@ def test_num_tokens_for_dispatch_uses_largest_pcp_rank(
         shard_decode_requests=True,
     )
 
-    actual = manager.get_num_tokens_for_dispatch(
+    _, actual = manager.get_dispatch_size(
         np.asarray(num_scheduled_tokens, dtype=np.int32),
         np.asarray(is_prefilling, dtype=np.bool_),
     )
@@ -841,3 +841,59 @@ def test_parallel_config_manages_decode_sharding(
     )
 
     assert parallel_config.pcp_shard_decode_requests is expected
+
+
+@pytest.mark.parametrize("dcp_size", [1, 2])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_pcp_prompt_tail_uses_decode_layout(dcp_size, mixed):
+    device = torch.device("cpu")
+    lengths = [1, 1, 8] if mixed else [1, 1]
+    batch = InputBatch.make_dummy(
+        len(lengths), sum(lengths), InputBuffers(4, 16, device)
+    )
+    batch.num_scheduled_tokens[:] = lengths
+    np.cumsum(lengths, out=batch.query_start_loc_np[1:])
+    batch.query_start_loc.copy_(torch.from_numpy(batch.query_start_loc_np))
+    batch.input_ids.copy_(torch.arange(batch.num_tokens))
+    batch.num_computed_tokens_np[:2] = [16, 127]
+    batch.positions[:2] = torch.tensor([16, 127])
+    batch.prefill_len_np[:2] = [16, 128]
+    batch.num_computed_prefill_tokens_np[:2] = [16, 127]
+    batch.has_prefill = True
+    batch.is_prefilling_np[1:] = True
+    batch.decode_graph_eligible = not mixed
+    if mixed:
+        batch.prefill_len_np[2] = 8
+        batch.positions[2:] = torch.arange(8)
+    runs_as_prefill = batch.is_prefilling_np.copy()
+    runs_as_prefill[1] = False
+    local_ids = []
+    for rank in range(2):
+        manager = PCPManager(
+            2,
+            rank,
+            device,
+            shard_decode_requests=dcp_size == 1,
+            max_num_reqs=4,
+            max_num_tokens=16,
+            dcp_world_size=dcp_size,
+        )
+        owners = [rank] if dcp_size == 1 else [0, 1]
+        nreqs, ntokens = manager.get_dispatch_size(
+            batch.num_scheduled_tokens, runs_as_prefill
+        )
+        assert ntokens == len(owners) + (4 if mixed else 0)
+        desc = (
+            BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, ntokens, None)
+            if mixed
+            else BatchExecutionDescriptor(CUDAGraphMode.FULL, ntokens, nreqs, 1)
+        )
+        local = manager.partition_batch(batch, desc, runs_as_prefill)
+        assert local.idx_mapping_np.tolist() == owners + ([2, 2] if mixed else [])
+        assert local.is_prefilling_np.tolist() == [False] * len(owners) + [True] * (
+            2 if mixed else 0
+        )
+        local_ids.append(local.input_ids)
+    restored = torch.cat(local_ids)[manager._hidden_restore_idx]
+    torch.testing.assert_close(restored, batch.input_ids)
+    assert manager.global_batch.is_prefilling_np[1]

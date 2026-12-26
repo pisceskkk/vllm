@@ -40,10 +40,11 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self.inputs_embeds: torch.Tensor | None = None
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        # PCP restores hidden states with an all-gather outside the captured model.
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
             self.vllm_config,
             self.device,
-            cudagraph_mode,
+            cudagraph_mode.mixed_mode() if self.pcp_manager else cudagraph_mode,
             self.vllm_config.get_decode_cudagraph_query_lens(
                 self.num_speculative_steps + 1
             ),
@@ -189,10 +190,11 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             num_reqs,
             # Use the actual number of tokens without padding added by
             # the target model during FULL cudagraph.
-            num_tokens,
+            input_batch.num_tokens,
             max_query_len,
             input_batch.decode_graph_eligible,
         )
+
         prefill_batch_desc, prefill_batch_sync = dispatch_cg_and_sync_dp(
             self.prefill_cudagraph_manager,
             num_reqs,
@@ -205,6 +207,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             ),
             need_eager=is_profile,
             dp_sync_state=dp_sync_state,
+            # Gathered KV slots and restore indices use the target's PCP stride.
+            allow_padding=self.pcp_manager is None,
             parallel_config=self.vllm_config.parallel_config,
         )
         num_tokens_across_dp = (

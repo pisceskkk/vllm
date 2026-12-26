@@ -21,7 +21,9 @@ import torch
 
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner, sort_batch_req_ids
+from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
 
@@ -137,13 +139,24 @@ def test_one_new_prompt_token_over_context_runs_as_decode():
     batch = {"d0": (16, 16), "tail": (128, 129), "mid": (64, 129)}
     batch.update({"fresh": (0, 1), "chunk": (120, 129)})
     runner = _make_runner(batch, decode_query_len=4)
-    scheduler_output = SimpleNamespace(
-        num_scheduled_tokens={"d0": 4, "tail": 4, "mid": 1, "fresh": 1, "chunk": 4},
-        total_num_scheduled_tokens=14,
-        scheduled_spec_decode_tokens={"d0": [1, 2, 3], "tail": [-1] * 3},
+    runner.pcp_manager = PCPManager(
+        2, 0, torch.device("cpu"), shard_decode_requests=True
     )
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_scheduled_tokens = {
+        "d0": 4,
+        "tail": 4,
+        "mid": 1,
+        "fresh": 1,
+        "chunk": 4,
+    }
+    scheduler_output.total_num_scheduled_tokens = 14
+    scheduler_output.scheduled_spec_decode_tokens = {"d0": [1, 2, 3], "tail": [-1] * 3}
     state, _ = runner.gather_batch_req_state(scheduler_output, False)
     assert state is not None
+    assert {
+        r for r, prefill in zip(state.req_ids, state.runs_as_prefill_np) if prefill
+    } == {"fresh", "chunk"}
     runs_as_decode = dict(zip(state.req_ids, state.prefill_runs_as_decode_np))
     assert runs_as_decode == {
         "d0": False,

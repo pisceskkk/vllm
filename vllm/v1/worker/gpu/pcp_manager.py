@@ -411,21 +411,21 @@ class PCPManager:
         )
         return segments_by_rank, per_rank_num_tokens
 
-    def get_num_tokens_for_dispatch(
-        self,
-        num_scheduled_tokens: np.ndarray,
-        is_prefilling: np.ndarray,
-    ) -> int:
-        """Return the largest real rank-local batch before graph padding."""
-        return max(
-            sum(
-                chunk_len
-                for _, _, chunk_len in self._iter_rank_chunks(
-                    rank, num_scheduled_tokens, is_prefilling
-                )
-            )
-            for rank in range(self.pcp_world_size)
-        )
+    def get_dispatch_size(
+        self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
+    ) -> tuple[int, int]:
+        """Largest rank-local request and token counts before graph padding."""
+        max_reqs = max_tokens = 0
+        for rank in range(self.pcp_world_size):
+            num_reqs = num_tokens = 0
+            for _, _, length in self._iter_rank_chunks(
+                rank, num_scheduled_tokens, is_prefilling
+            ):
+                num_reqs += 1
+                num_tokens += length
+            max_reqs = max(max_reqs, num_reqs)
+            max_tokens = max(max_tokens, num_tokens)
+        return max_reqs, max_tokens
 
     @staticmethod
     def _resolve_num_reqs_after_padding(
@@ -435,7 +435,7 @@ class PCPManager:
     ) -> int:
         if padded_num_reqs is None:
             return num_local_reqs
-        if input_batch.has_prefill:
+        if not input_batch.decode_graph_eligible:
             raise RuntimeError("PCP FULL graphs require a decode-only batch.")
         assert padded_num_reqs >= num_local_reqs, (
             "PCP graph request capacity must cover the rank-local batch: "
@@ -454,7 +454,10 @@ class PCPManager:
         return self._global_batch
 
     def partition_batch(
-        self, input_batch: InputBatch, batch_desc: "BatchExecutionDescriptor"
+        self,
+        input_batch: InputBatch,
+        batch_desc: "BatchExecutionDescriptor",
+        is_prefilling: np.ndarray | None = None,
     ) -> InputBatch:
         assert self._input_buffers is not None
         input_buffers = self._input_buffers
@@ -464,7 +467,8 @@ class PCPManager:
 
         num_scheduled_tokens = global_batch.num_scheduled_tokens
         num_computed_tokens = global_batch.num_computed_tokens_np
-        is_prefilling = global_batch.is_prefilling_np
+        if is_prefilling is None:
+            is_prefilling = global_batch.is_prefilling_np
 
         padded_num_tokens = None
         padded_num_reqs = None
@@ -643,11 +647,11 @@ class PCPManager:
         local_num_computed_prefill_tokens_np = np.minimum(
             local_start_pos_np, local_prefill_len_np
         )
-        real_local_is_prefilling_np = (
-            local_num_computed_prefill_tokens_np < local_prefill_len_np
-        )
         local_is_prefilling_np = np.zeros(num_reqs_after_padding, dtype=np.bool_)
-        local_is_prefilling_np[:num_local_reqs] = real_local_is_prefilling_np
+        if num_local_tokens:
+            local_is_prefilling_np[:num_local_reqs] = is_prefilling[
+                local_to_global_batch_req_idx_np
+            ]
         local_has_prefill = bool(local_is_prefilling_np.any())
         seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_after_padding, dtype=np.int32)
         seq_lens_cpu_upper_bound_np[:num_local_reqs] = (
@@ -709,6 +713,11 @@ class PCPManager:
             max_seq_len_np=None,
             has_prefill=local_has_prefill,
             decode_graph_eligible=not local_has_prefill,
+            max_query_len=(
+                batch_desc.max_query_len
+                or batch_desc.uniform_token_count
+                or input_batch.max_query_len
+            ),
             prefill_runs_as_decode_np=None,
             input_ids=input_buffers.input_ids[:num_local_tokens_padded],
             positions=input_buffers.positions[:num_local_tokens_padded],
@@ -848,6 +857,8 @@ class PCPManager:
             self._local_gather_idx,
             out=local_batch.input_ids[:num_local_tokens],
         )
+        if num_local_tokens > local_batch.num_tokens:
+            local_batch.input_ids[local_batch.num_tokens : num_local_tokens].zero_()
         self.draft_prefill_batch = local_batch
 
     def restore_draft_prefill(

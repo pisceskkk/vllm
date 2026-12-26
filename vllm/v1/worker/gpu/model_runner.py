@@ -1460,18 +1460,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
 
         prefill_runs_as_decode_np = None
-        decode_graph_eligible = not has_prefill
-        if has_prefill and self.pcp_manager is None:
+        runs_as_prefill_np = is_prefilling_np
+        if has_prefill:
             # One new prompt token over existing context (possibly padded with
-            # placeholder drafts) runs as a decode. PCP partitions prefill rows.
+            # placeholder drafts) runs as a decode.
             num_new_tokens = num_scheduled_tokens
             if num_draft_tokens_np is not None:
                 num_new_tokens = num_new_tokens - num_draft_tokens_np
             one_token_ext = (num_new_tokens == 1) & (num_computed_prefill_tokens_np > 0)
             prefill_runs_as_decode_np = is_prefilling_np & one_token_ext
-            decode_graph_eligible = bool(
-                (prefill_runs_as_decode_np | ~is_prefilling_np).all()
-            )
+            runs_as_prefill_np = is_prefilling_np & ~prefill_runs_as_decode_np
+        decode_graph_eligible = not has_prefill or not runs_as_prefill_np.any()
 
         batch_state = BatchReqState(
             req_ids=req_ids,
@@ -1483,6 +1482,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_computed_prefill_tokens_np=num_computed_prefill_tokens_np,
             is_prefilling_np=is_prefilling_np,
             has_prefill=has_prefill,
+            runs_as_prefill_np=runs_as_prefill_np,
             prefill_runs_as_decode_np=prefill_runs_as_decode_np,
             decode_graph_eligible=decode_graph_eligible,
             max_seq_len_np=max_seq_len_np,
@@ -1564,8 +1564,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         # Get query_start_loc.
-        # num_reqs_padded is None for PIECEWISE graphs (no request padding needed)
-        num_reqs_padded = batch_desc.num_reqs or num_reqs
+        # PCP applies graph padding only to the rank-local batch.
+        num_reqs_padded = num_reqs
+        if self.pcp_manager is None:
+            num_reqs_padded = batch_desc.num_reqs or num_reqs
         query_start_loc_np = np.empty(self.max_num_reqs + 1, dtype=np.int32)
         query_start_loc_np[0] = 0
         np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
@@ -1695,7 +1697,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
         )
         if self.pcp_manager is not None:
-            input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
+            input_batch = self.pcp_manager.partition_batch(
+                input_batch, batch_desc, batch_req_state.runs_as_prefill_np
+            )
         return input_batch
 
     def prepare_attn(
@@ -1900,6 +1904,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Get batch descriptor and sync across DP ranks.
         num_reqs = len(scheduler_output.num_scheduled_tokens)
+        num_reqs_for_dispatch = num_reqs
         num_toks = scheduler_output.total_num_scheduled_tokens
         max_query_len: int | None = max(scheduler_output.num_scheduled_tokens.values())
         batch_req_state, uniform_tok_count = self.gather_batch_req_state(
@@ -1911,9 +1916,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # A query-length bound alone would admit a short prefill.
                 max_query_len = None
             if self.pcp_manager is not None:
-                num_toks = self.pcp_manager.get_num_tokens_for_dispatch(
+                num_reqs_for_dispatch, num_toks = self.pcp_manager.get_dispatch_size(
                     batch_req_state.num_scheduled_tokens,
-                    batch_req_state.is_prefilling_np,
+                    batch_req_state.runs_as_prefill_np,
                 )
 
         num_active_loras = 0
@@ -1932,7 +1937,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
-            num_reqs,
+            num_reqs_for_dispatch,
             num_toks,
             uniform_tok_count,
             self.dp_size,
@@ -1946,6 +1951,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            num_reqs_for_dp=num_reqs,
         )
 
         if batch_desc.num_tokens == 0:
@@ -2662,6 +2668,7 @@ class BatchReqState(NamedTuple):
     is_prefilling_np: np.ndarray  # [num_reqs]
     max_seq_len_np: np.ndarray | None  # [num_reqs], None in non-pp case
     has_prefill: bool
+    runs_as_prefill_np: np.ndarray  # [num_reqs]
     prefill_runs_as_decode_np: np.ndarray | None  # [num_reqs]
     decode_graph_eligible: bool
 

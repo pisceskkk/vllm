@@ -60,6 +60,7 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    num_reqs_for_dp: int | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
@@ -72,7 +73,7 @@ def sync_cudagraph_and_dp_padding(
     tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
     tensor[3][dp_rank] = max_query_len or -1  # (-1 means None)
     tensor[4][dp_rank] = int(allow_ubatching)
-    tensor[5][dp_rank] = num_reqs
+    tensor[5][dp_rank] = num_reqs if num_reqs_for_dp is None else num_reqs_for_dp
     tensor[6][dp_rank] = int(allow_skip_drafts)
     if should_skip_dp_coordination():
         tensor[:] = tensor[:, dp_rank, None].clone()
@@ -244,6 +245,8 @@ def dispatch_cg_and_sync_dp(
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
     dp_sync_state: DPSyncState | None = None,
+    num_reqs_for_dp: int | None = None,
+    allow_padding: bool = True,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -256,6 +259,8 @@ def dispatch_cg_and_sync_dp(
         cudagraph_manager: Manager to dispatch against. May be None only when
             `need_eager` is True (profile run).
         num_reqs: Requests in this rank's batch.
+        num_reqs_for_dp: Unsharded request count for drafters that reuse the
+            DP sync after PCP restores the global batch. Defaults to num_reqs.
         num_tokens: Tokens in this rank's batch, already padded by the caller.
         uniform_token_count: Per-request token count if this rank's batch is a
             uniform decode, else None. `dp_sync_state.uniform_token_count` takes its
@@ -267,6 +272,8 @@ def dispatch_cg_and_sync_dp(
             eligible, keeps the batch out of graphs that constrain it. Reusing a
             sync replaces this with `dp_sync_state.max_query_len`, including
             when it is None.
+        allow_padding: Whether a drafter reusing the target layout may round
+            its token count up to the next graph bucket.
         need_eager: Force `CUDAGraphMode.NONE` instead of dispatching.
         num_active_loras: Active LoRA count for this rank. Does not need
             cross-rank agreement; it never changes a bucket's token count.
@@ -313,6 +320,10 @@ def dispatch_cg_and_sync_dp(
                 dp_sync_state.max_query_len if dp_sync_state else max_query_len
             ),
         )
+        if not allow_padding and batch_desc.num_tokens != num_tokens:
+            batch_desc = BatchExecutionDescriptor(
+                CUDAGraphMode.NONE, num_tokens, num_reqs
+            )
 
     if dp_size == 1:
         # all-reduce-overlap: the split is a local decision; a split step runs eager.
@@ -366,4 +377,5 @@ def dispatch_cg_and_sync_dp(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,
+        num_reqs_for_dp=num_reqs_for_dp,
     )
