@@ -16,7 +16,7 @@ from datetime import datetime
 from enum import IntEnum
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import torch
 from pydantic import ConfigDict, Field, model_validator
@@ -30,7 +30,7 @@ from vllm.utils.math_utils import cdiv
 
 from .attention import AttentionConfig, HiSparseConfig
 from .aux_output import AuxOutputConfig
-from .cache import QUANTIZED_MAMBA_SSM_DTYPES, CacheConfig, CacheDType
+from .cache import QUANTIZED_MAMBA_SSM_DTYPES, CacheConfig
 from .compilation import (
     CompilationConfig,
     CompilationMode,
@@ -86,14 +86,13 @@ if TYPE_CHECKING:
 
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
     from vllm.sampling_params import BeamSearchParams, SamplingParams
-    from vllm.v1.kv_cache_interface import KVCacheGroup, MLAAttentionSpec
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 else:
     PreTrainedConfig = Any
 
     QuantizationConfig = Any
 
     KVCacheGroup = Any
-    MLAAttentionSpec = Any
 
 logger = init_logger(__name__)
 
@@ -4060,163 +4059,6 @@ class VllmConfig:
         )
         model.max_model_len = limit + output_slots
 
-    def _mla_auto_backend_is_flashinfer(
-        self,
-        mla_spec: "MLAAttentionSpec | None",
-        has_sliding_window: bool = False,
-    ) -> bool:
-        is_cuda = current_platform.is_cuda()
-        if current_platform.is_rocm():
-            return False
-        if (
-            type(current_platform).__name__ == "NonNvmlCudaPlatform"
-            and not torch.cuda.is_initialized()
-        ):
-            return True
-        from vllm.v1.attention.backend import AttentionType
-        from vllm.v1.attention.backends.registry import AttentionBackendEnum
-        from vllm.v1.attention.selector import AttentionSelectorConfig
-        from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, SparseCacheRole
-
-        if mla_spec is not None and (
-            isinstance(mla_spec, HiddenStateCacheSpec)
-            or mla_spec.cache_role == SparseCacheRole.INDEXER
-        ):
-            return False
-        attention_config = getattr(self, "attention_config", None)
-        cache_config = getattr(self, "cache_config", None)
-        model_config = getattr(self, "model_config", None)
-        model_dtype = getattr(model_config, "dtype", None)
-        dtype = (
-            model_dtype
-            if isinstance(model_dtype, torch.dtype)
-            else mla_spec.dtype
-            if mla_spec is not None
-            and mla_spec.dtype in (torch.float16, torch.bfloat16)
-            else torch.bfloat16
-        )
-        kv_cache_dtype = (
-            mla_spec.cache_dtype_str if mla_spec is not None else None
-        ) or (cache_config.cache_dtype if cache_config is not None else "auto")
-        block_size = (
-            cache_config.block_size
-            if cache_config is not None and cache_config.user_specified_block_size
-            else None
-        )
-        use_sparse = mla_spec is not None and (
-            mla_spec.cache_role == SparseCacheRole.SPARSE
-            or mla_spec.model_version is not None
-        )
-        num_heads: int | None = None
-        if model_config is not None:
-            try:
-                num_heads = model_config.get_num_attention_heads(self.parallel_config)
-            except Exception:
-                num_heads = None
-        selector_config = AttentionSelectorConfig(
-            head_size=mla_spec.head_size if mla_spec is not None else 576,
-            dtype=dtype,
-            kv_cache_dtype=cast(CacheDType | None, kv_cache_dtype),
-            block_size=block_size,
-            use_mla=True,
-            use_sparse=use_sparse,
-            attn_type=AttentionType.DECODER,
-            has_sliding_window=has_sliding_window,
-            use_non_causal=bool(getattr(attention_config, "use_non_causal", False)),
-            use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
-            use_kv_connector=(
-                self.kv_transfer_config is not None
-                and self.kv_transfer_config.is_kv_transfer_instance
-            ),
-            use_pcp=self.parallel_config.prefill_context_parallel_size > 1,
-            use_adaptive_verification=bool(
-                self.speculative_config is not None
-                and self.speculative_config.enable_adaptive_verification
-            ),
-            use_dcp=self.parallel_config.decode_context_parallel_size > 1,
-            use_rswa=bool(
-                model_config is not None
-                and getattr(model_config, "rswa_window", None) is not None
-            ),
-            use_hisparse=bool(
-                use_sparse
-                and getattr(attention_config, "hisparse_config", None) is not None
-            ),
-        )
-        try:
-            with set_current_vllm_config(self):
-                backend_cls = current_platform.get_attn_backend_cls(
-                    cast(Any, None), selector_config, num_heads=num_heads
-                )
-        except Exception:
-            return is_cuda
-        if not backend_cls:
-            return is_cuda
-        return backend_cls == AttentionBackendEnum.FLASHINFER_MLA.get_path()
-
-    def _mooncake_store_native_dcp_requires_interleave_one(
-        self, kv_cache_groups: Sequence["KVCacheGroup"]
-    ) -> bool:
-        from vllm.v1.core.single_type_kv_cache_manager import get_kv_cache_kind
-        from vllm.v1.kv_cache_interface import KVCacheSpecKind, MLAAttentionSpec
-
-        attention_config = getattr(self, "attention_config", None)
-        default_backend = getattr(attention_config, "backend", None)
-        backend_per_kind = getattr(attention_config, "backend_per_kind", None) or {}
-        has_group_specs = False
-        has_mla = False
-        for group in kv_cache_groups:
-            specs = getattr(group, "kv_cache_specs", None)
-            if not specs:
-                continue
-            has_group_specs = True
-            mla_specs = [s for s in specs.values() if isinstance(s, MLAAttentionSpec)]
-            if not mla_specs:
-                continue
-            has_mla = True
-            manager_config = getattr(group, "manager_config", None)
-            kind = (
-                get_kv_cache_kind(manager_config, specs.values())
-                if manager_config is not None
-                else None
-            )
-            backend = (
-                backend_per_kind.get(kind, default_backend)
-                if kind is not None
-                else default_backend
-            )
-            if backend is not None:
-                if getattr(backend, "name", backend) == "FLASHINFER_MLA":
-                    return True
-            elif self._mla_auto_backend_is_flashinfer(
-                mla_specs[0],
-                has_sliding_window=(kind == KVCacheSpecKind.SLIDING_WINDOW_MLA),
-            ):
-                return True
-        if not has_group_specs:
-            has_mla = bool(
-                getattr(getattr(self, "model_config", None), "use_mla", True)
-            )
-            if has_mla:
-                explicit_backends = [
-                    b
-                    for b in (default_backend, *backend_per_kind.values())
-                    if b is not None
-                ]
-                if explicit_backends:
-                    if any(
-                        getattr(b, "name", b) == "FLASHINFER_MLA"
-                        for b in explicit_backends
-                    ):
-                        return True
-                elif self._mla_auto_backend_is_flashinfer(None):
-                    return True
-        return (
-            has_mla
-            and self.speculative_config is not None
-            and current_platform.is_rocm()
-        )
-
     def adjust_dcp_kv_cache_interleave_size(
         self, kv_cache_groups: list["KVCacheGroup"]
     ) -> None:
@@ -4280,12 +4122,6 @@ class VllmConfig:
                 self.parallel_config.dcp_kv_cache_interleave_size > 1
                 or self.parallel_config.cp_kv_cache_interleave_size > 1
                 or not sharded_groups
-                or (
-                    not self.parallel_config.dcp_gather
-                    and self._mooncake_store_native_dcp_requires_interleave_one(
-                        kv_cache_groups
-                    )
-                )
             ):
                 return
             kv_cache_groups = sharded_groups
