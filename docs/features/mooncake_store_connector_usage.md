@@ -287,7 +287,18 @@ than writing duplicate copies of the same Store object.
 
 Sharing requires the same model, cache prefix, layer grouping, physical
 cache layout, value schema, and allocation policy. Sharded groups also require
-matching DCP size and `cp_kv_cache_interleave_size`; sliding-window policies
+matching DCP size and physical token interleave (`group.block_size` under
+`--dcp-gather`, `cp_kv_cache_interleave_size` under native DCP). When
+`--cp-kv-cache-interleave-size` is omitted with `DCP > 1` on
+`MooncakeStoreConnector` (standalone or paired only with
+`SimpleCPUOffloadConnector` in `MultiConnector`), vLLM resolves
+`cp_kv_cache_interleave_size` to the greatest common divisor of the local
+DCP-sharded KV block sizes, while explicit values take precedence. Native DCP
+attention backends that require `cp_kv_cache_interleave_size=1` (such as
+`FLASHINFER_MLA`, or ROCm MLA with speculative decoding) can either pass
+`--cp-kv-cache-interleave-size 1`, select an interleave-capable MLA backend, or
+enable `--dcp-gather`.
+Sliding-window policies
 must agree on their window and retained-token settings. Configure the same
 `cache_prefix` on every sharing endpoint. A different `store_tp_size` fallback
 does not change these MLA keys when DCP is enabled.

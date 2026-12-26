@@ -66,8 +66,18 @@ from vllm.transformers_utils.config import (
     try_get_dense_modules,
 )
 from vllm.v1.attention.backend import AttentionCGSupport
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheGroup,
+    MambaSpec,
+    MLAAttentionSpec,
+)
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dfly.config import DFlySpeculatorConfig
@@ -994,6 +1004,340 @@ def test_moriio_dcp_interleave_size_defaults_to_block_size(
     ]
     VllmConfig.adjust_dcp_kv_cache_interleave_size(config, kv_cache_groups)
 
+    assert config.parallel_config.cp_kv_cache_interleave_size == expected
+
+
+def _make_sharded_mla_group(
+    block_size: int = 16, *, dcp_sharded: bool = True
+) -> KVCacheGroup:
+    spec = MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float16,
+        dcp_sharded=dcp_sharded,
+    )
+    return KVCacheGroup.from_layers(
+        {
+            f"layer.{block_size}.{int(dcp_sharded)}": FullAttentionManager.layer_config(
+                spec
+            )
+        }
+    )
+
+
+@pytest.mark.parametrize("dcp_gather", [False, True])
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("auto", 16),
+        ("explicit-1", 1),
+        ("explicit-8", 8),
+        ("direct-parallel-8", 8),
+        ("explicit-3", 3),
+        ("explicit-32", 32),
+        ("deprecated-8", 8),
+        ("both-cp4-deprecated8", 8),
+    ],
+)
+def test_mooncake_store_dcp_interleave_auto_adjust_and_precedence(
+    caplog, disable_log_dedup, dcp_gather, mode, expected
+):
+    cp_interleave = 1
+    dcp_interleave = 1
+    allow_auto = True
+    if mode.startswith("explicit-"):
+        cp_interleave = int(mode.split("-")[1])
+        allow_auto = False
+    elif mode == "direct-parallel-8":
+        cp_interleave = 8
+    elif mode == "deprecated-8":
+        dcp_interleave = 8
+    elif mode == "both-cp4-deprecated8":
+        cp_interleave = 4
+        dcp_interleave = 8
+        allow_auto = False
+
+    config = VllmConfig(
+        cache_config=CacheConfig(block_size=16, enable_extensible_kv_cache=False),
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            decode_context_parallel_size=2,
+            dcp_gather=dcp_gather,
+            cp_kv_cache_interleave_size=cp_interleave,
+            dcp_kv_cache_interleave_size=dcp_interleave,
+            _allow_auto_resolve_cp_interleave_size=allow_auto,
+            distributed_executor_backend="mp",
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeStoreConnector",
+            kv_role="kv_both",
+        ),
+    )
+    groups = [_make_sharded_mla_group(16)]
+    with caplog.at_level(logging.INFO):
+        config.adjust_dcp_kv_cache_interleave_size(groups)
+
+    assert config.parallel_config.cp_kv_cache_interleave_size == expected
+    if mode == "auto":
+        assert "automatically adjusted from 1 to block_size 16" in caplog.text
+    else:
+        assert "automatically adjusted" not in caplog.text
+
+    if expected in (3, 32):
+        with pytest.raises(AssertionError, match="divisible by"):
+            config.validate_block_size()
+    else:
+        config.validate_block_size()
+
+
+@pytest.mark.parametrize(
+    ("peer_connector", "with_mtp", "module_path", "groups_kind", "expected"),
+    [
+        (None, False, None, "single", 16),
+        (None, False, "custom.connector_mod", "single", 1),
+        ("SimpleCPUOffloadConnector", False, None, "single", 16),
+        ("SimpleCPUOffloadConnector", False, "custom.connector_mod", "single", 1),
+        # Untouched NixlPull / MoRIIO precedence (min across all / sharded groups):
+        ("NixlConnector", False, None, "sharded16_unsharded8", 8),
+        ("NixlPullConnector", False, None, "sharded16_unsharded8", 8),
+        ("MoRIIOConnector", False, None, "sharded16_sharded24", 16),
+        ("MoRIIOConnector", True, None, "single", 1),
+        # Unproven or incompatible MultiConnector peers do not auto-adjust:
+        ("MooncakeConnector", False, None, "single", 1),
+        ("MooncakePullConnector", False, None, "single", 1),
+        ("LMCacheMPConnector", False, None, "single", 1),
+        ("OffloadingConnector", False, None, "single", 1),
+        ("NixlPushConnector", False, None, "single", 1),
+        ("UMBPStoreConnector", False, None, "single", 1),
+        ("LMCacheConnectorV1", False, None, "single", 1),
+        ("ExampleConnector", False, None, "single", 1),
+    ],
+)
+def test_mooncake_store_multi_connector_dcp_interleave(
+    peer_connector, with_mtp, module_path, groups_kind, expected
+):
+    config = VllmConfig(
+        cache_config=CacheConfig(block_size=16, enable_extensible_kv_cache=False),
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            decode_context_parallel_size=2,
+            distributed_executor_backend="mp",
+        ),
+    )
+    if peer_connector is None and module_path is not None:
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="MooncakeStoreConnector",
+            kv_role="kv_both",
+            kv_connector_module_path=module_path,
+        )
+    else:
+        connectors = [{"kv_connector": "MooncakeStoreConnector", "kv_role": "kv_both"}]
+        if peer_connector is not None:
+            peer: dict[str, object] = {
+                "kv_connector": peer_connector,
+                "kv_role": "kv_both",
+            }
+            if module_path is not None:
+                peer["kv_connector_module_path"] = module_path
+            connectors.insert(0, peer)
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"connectors": connectors},
+        )
+    if with_mtp:
+        config.speculative_config = fake_speculative_config(method="mtp")
+    if groups_kind == "sharded16_unsharded8":
+        groups = [
+            _make_sharded_mla_group(16, dcp_sharded=True),
+            _make_sharded_mla_group(8, dcp_sharded=False),
+        ]
+    elif groups_kind == "sharded16_sharded24":
+        groups = [
+            _make_sharded_mla_group(16, dcp_sharded=True),
+            _make_sharded_mla_group(24, dcp_sharded=True),
+        ]
+    else:
+        groups = [_make_sharded_mla_group(16)]
+    config.adjust_dcp_kv_cache_interleave_size(groups)
+
+    assert config.parallel_config.cp_kv_cache_interleave_size == expected
+
+
+def test_mooncake_store_dcp_interleave_heterogeneous_and_non_sharded_groups():
+    def _make_cfg(explicit_interleave: int | None = None) -> VllmConfig:
+        return VllmConfig(
+            cache_config=CacheConfig(block_size=128, enable_extensible_kv_cache=False),
+            device_config=DeviceConfig(device="cpu"),
+            parallel_config=ParallelConfig(
+                tensor_parallel_size=2,
+                decode_context_parallel_size=2,
+                cp_kv_cache_interleave_size=explicit_interleave or 1,
+                _allow_auto_resolve_cp_interleave_size=explicit_interleave is None,
+                distributed_executor_backend="mp",
+            ),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="MooncakeStoreConnector",
+                kv_role="kv_both",
+            ),
+        )
+
+    # Sharded full MLA (128) + unsharded smaller prefix-cacheable SWA (32) +
+    # unsharded non-prefix-cacheable ring (8) + unsharded Mamba (7).
+    swa_spec = MLAAttentionSpec(
+        block_size=32,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float16,
+        dcp_sharded=False,
+    )
+    ring_spec = AttentionSpec(
+        block_size=8,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float16,
+        dcp_sharded=False,
+    )
+    mamba_spec = MambaSpec(
+        block_size=7,
+        shapes=((4, 8),),
+        dtypes=(torch.float32,),
+    )
+    hybrid_groups = [
+        _make_sharded_mla_group(128, dcp_sharded=True),
+        KVCacheGroup.from_layers(
+            {"swa.0": SlidingWindowManager.layer_config(swa_spec, sliding_window=128)}
+        ),
+        KVCacheGroup.from_layers(
+            {"ring.0": CircularBufferManager.layer_config(ring_spec)}
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "mamba.0": MambaManager.layer_config(
+                    mamba_spec, enable_prefix_caching=False
+                )
+            }
+        ),
+    ]
+    cfg = _make_cfg()
+    cfg.adjust_dcp_kv_cache_interleave_size(hybrid_groups)
+    assert cfg.parallel_config.cp_kv_cache_interleave_size == 128
+    # EngineCore lowers cache_config.block_size to min(prefix_cacheable) == 32;
+    # validate_block_size(hybrid_groups) validates DCP-sharded group(s) (128)
+    # without storing mutable state on CacheConfig.
+    cfg.cache_config.block_size = 32
+    cfg.validate_block_size(hybrid_groups)
+    cfg.adjust_dcp_kv_cache_interleave_size([])
+    with pytest.raises(AssertionError, match=r"Block_size\(32\).*divisible by"):
+        cfg.validate_block_size()
+
+    bad_hybrid_cfg = _make_cfg(explicit_interleave=48)
+    bad_hybrid_cfg.adjust_dcp_kv_cache_interleave_size(hybrid_groups)
+    bad_hybrid_cfg.cache_config.block_size = 32
+    with pytest.raises(AssertionError, match=r"Block_size\(128\).*divisible by"):
+        bad_hybrid_cfg.validate_block_size(hybrid_groups)
+
+    # Heterogeneous DCP-sharded groups resolve to GCD so every sharded group divides.
+    hetero_sharded_groups = [
+        _make_sharded_mla_group(16, dcp_sharded=True),
+        _make_sharded_mla_group(24, dcp_sharded=True),
+    ]
+    gcd_cfg = _make_cfg()
+    gcd_cfg.adjust_dcp_kv_cache_interleave_size(hetero_sharded_groups)
+    assert gcd_cfg.parallel_config.cp_kv_cache_interleave_size == 8
+    gcd_cfg.cache_config.block_size = 16
+    gcd_cfg.validate_block_size(hetero_sharded_groups)
+
+    bad_hetero_cfg = _make_cfg(explicit_interleave=16)
+    bad_hetero_cfg.adjust_dcp_kv_cache_interleave_size(hetero_sharded_groups)
+    bad_hetero_cfg.cache_config.block_size = 16
+    with pytest.raises(AssertionError, match=r"Block_size\(24\).*divisible by"):
+        bad_hetero_cfg.validate_block_size(hetero_sharded_groups)
+
+    # Only non-sharded groups -> interleave remains 1.
+    unsharded_only_cfg = _make_cfg()
+    unsharded_only_cfg.adjust_dcp_kv_cache_interleave_size(hybrid_groups[1:])
+    assert unsharded_only_cfg.parallel_config.cp_kv_cache_interleave_size == 1
+    unsharded_only_cfg.cache_config.block_size = 32
+    unsharded_only_cfg.validate_block_size(hybrid_groups[1:])
+
+
+@pytest.mark.parametrize(
+    ("dcp_size", "connector"),
+    [
+        (1, "MooncakeStoreConnector"),
+        (2, None),
+        (2, "MooncakeConnector"),
+        (2, "MooncakePullConnector"),
+        (2, "NixlPushConnector"),
+        (2, "UMBPStoreConnector"),
+        (2, "LMCacheConnectorV1"),
+    ],
+)
+def test_dcp_interleave_unchanged_for_dcp1_none_and_other_connectors(
+    dcp_size, connector
+):
+    config = VllmConfig(
+        cache_config=CacheConfig(block_size=16, enable_extensible_kv_cache=False),
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            decode_context_parallel_size=dcp_size,
+            distributed_executor_backend="mp",
+        ),
+        kv_transfer_config=(
+            KVTransferConfig(kv_connector=connector, kv_role="kv_both")
+            if connector is not None
+            else None
+        ),
+    )
+    config.adjust_dcp_kv_cache_interleave_size([_make_sharded_mla_group(16)])
+    assert config.parallel_config.cp_kv_cache_interleave_size == 1
+
+
+@pytest.mark.parametrize(
+    ("engine_kwargs", "expected"),
+    [
+        ({}, 16),
+        ({"cp_kv_cache_interleave_size": 1}, 1),
+        ({"cp_kv_cache_interleave_size": 8}, 8),
+        ({"dcp_kv_cache_interleave_size": 8}, 8),
+    ],
+)
+def test_mooncake_store_engine_args_dcp_interleave_precedence(engine_kwargs, expected):
+    from vllm.engine.arg_utils import EngineArgs
+
+    engine_args = EngineArgs(
+        tensor_parallel_size=2,
+        decode_context_parallel_size=2,
+        **engine_kwargs,
+    )
+    config = VllmConfig(
+        cache_config=CacheConfig(block_size=16, enable_extensible_kv_cache=False),
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=engine_args.tensor_parallel_size,
+            decode_context_parallel_size=engine_args.decode_context_parallel_size,
+            dcp_kv_cache_interleave_size=engine_args.dcp_kv_cache_interleave_size,
+            cp_kv_cache_interleave_size=(
+                engine_args.cp_kv_cache_interleave_size
+                if engine_args.cp_kv_cache_interleave_size is not None
+                else ParallelConfig.cp_kv_cache_interleave_size
+            ),
+            _allow_auto_resolve_cp_interleave_size=(
+                engine_args.cp_kv_cache_interleave_size is None
+            ),
+            distributed_executor_backend="mp",
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeStoreConnector",
+            kv_role="kv_both",
+        ),
+    )
+    config.adjust_dcp_kv_cache_interleave_size([_make_sharded_mla_group(16)])
     assert config.parallel_config.cp_kv_cache_interleave_size == expected
 
 

@@ -142,7 +142,7 @@ def can_initialize(
                 g.block_size for g in kv_cache_groups
             )
 
-        vllm_config.validate_block_size()
+        vllm_config.validate_block_size(global_kv_cache_groups)
         return scheduler_kv_cache_config
 
     if model_arch == "MoonshotKimiaForCausalLM":

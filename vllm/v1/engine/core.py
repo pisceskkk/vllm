@@ -385,7 +385,7 @@ class EngineCore:
         if kv_cache_groups and not extensible:
             update_kv_cache_capacity(vllm_config, scheduler_kv_cache_config)
 
-        vllm_config.validate_block_size()
+        vllm_config.validate_block_size(global_kv_cache_groups)
 
         scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
             scheduler_kv_cache_config, vllm_config
