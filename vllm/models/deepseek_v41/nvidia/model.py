@@ -102,6 +102,7 @@ from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
     DeepseekV4FlashInferSM120Attention,
 )
 from vllm.models.deepseek_v41.nvidia.flashmla import DeepseekV4FlashMLAAttention
+from vllm.models.deepseek_v41.shardq import can_shard_topk
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
@@ -1601,7 +1602,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if any(
                 a.accepts_unnormed_unroped_query
                 or not is_quantized_kv_cache(a.kv_cache_dtype)
-                or 0 <= a.candidate_source_layer <= a.layer_id
+                or not can_shard_topk(
+                    a.layer_id,
+                    a.index_source_layer_id,
+                    a.candidate_source_layer,
+                    self.start_layer,
+                )
                 for a in group
             ):
                 continue

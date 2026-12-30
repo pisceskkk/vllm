@@ -10,8 +10,14 @@ from tests.config_utils import create_test_vllm_config
 from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm.config import set_current_vllm_config
 from vllm.models.deepseek_v41.attention import DeepseekV4IndexerCache
-from vllm.models.deepseek_v41.shardq import copy_shardq_out, shardq_prefill_runs
+from vllm.models.deepseek_v41.nvidia.pipeline import get_pipeline_boundaries
+from vllm.models.deepseek_v41.shardq import (
+    can_shard_topk,
+    copy_shardq_out,
+    shardq_prefill_runs,
+)
 from vllm.models.deepseek_v41.sparse_mla import DeepseekV4FlashMLAMetadata
+from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
     DeepseekV32IndexerPrefillMetadata,
@@ -77,26 +83,56 @@ def test_prefill_runs_follow_indexer_rows(rank):
     )
 
 
-def test_short_context_fill_follows_shardq_rows():
-    positions = torch.arange(10, 20)
+def test_pipeline_topk_stays_in_batch_order():
+    config = DeepseekV41Config(
+        text_config={
+            "num_hidden_layers": 40,
+            "compress_ratios": [0, 0] + [2] * 18 + [1] * 20,
+            "kv_source_layer_ids": [2, 8, 14, 20],
+            "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+            "candidate_source_layer_id": 20,
+        }
+    )
+    (incoming,) = get_pipeline_boundaries(config, [(0, 17), (17, 40)])
+    assert incoming.index_source == 14
+    candidate = config.candidate_source_layer_id
+    assert can_shard_topk(17, 14, candidate, stage_start=14)
+    assert not can_shard_topk(20, 20, candidate, stage_start=17)
+    for layer in range(17, 20):
+        assert not can_shard_topk(
+            layer, incoming.index_source, candidate, stage_start=17
+        )
+
+
+@pytest.mark.parametrize("gather_topk", [False, True])
+def test_short_context_fill_follows_attention_layout(gather_topk):
+    positions = torch.arange(1024)
+    indices, _ = upload_shardq_indices(
+        _split([1024]), torch.tensor([0, 1024]), torch.device("cpu")
+    )
     metadata = DeepseekV32IndexerMetadata(
-        seq_lens=torch.tensor([11, 12, 20]),
-        max_seq_len=20,
-        slot_mapping=torch.arange(10),
-        num_decodes=2,
-        num_decode_tokens=2,
+        seq_lens=torch.tensor([1024]),
+        max_seq_len=1024,
+        slot_mapping=positions,
+        num_decodes=0,
+        num_decode_tokens=0,
         num_prefills=1,
-        num_prefill_tokens=8,
+        num_prefill_tokens=1024,
         prefill=DeepseekV32IndexerPrefillMetadata(
-            chunks=[], shardq_gather_indices=torch.tensor([0, 1, 5, 6])
+            chunks=[], shardq_gather_indices=indices
         ),
     )
     config = create_test_vllm_config()
     with set_current_vllm_config(config):
-        cache = DeepseekV4IndexerCache(128, torch.uint8, "indexer", config.cache_config)
+        cache = DeepseekV4IndexerCache(
+            128, torch.uint8, "indexer", config.cache_config, compress_ratio=2
+        )
+    cache.use_shardq = True
+    cache.gather_shardq_topk = gather_topk
     rows, num_tokens = cache.short_context_topk_rows(positions, metadata)
-    assert num_tokens == 4
-    torch.testing.assert_close(rows, torch.tensor([10, 11, 15, 16]))
+    assert num_tokens == (1024 if gather_topk else 256)
+    torch.testing.assert_close(rows, positions if gather_topk else positions[indices])
+    assert rows[-1] == 1023
 
 
 def test_copy_shardq_out_leaves_padding_untouched():

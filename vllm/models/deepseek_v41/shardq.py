@@ -19,6 +19,16 @@ class DSV41ShardQ:
     run_req: torch.Tensor
 
 
+def can_shard_topk(
+    layer_id: int, index_source: int | None, candidate_source: int, stage_start: int
+) -> bool:
+    """Whether the layer's top-k producer can publish compact rows."""
+    # Earlier pipeline stages send pp_topk in full batch order.
+    return (index_source is None or index_source >= stage_start) and not (
+        0 <= candidate_source <= layer_id
+    )
+
+
 def shardq_prefill_runs(
     cm: CommonAttentionMetadata, split: ShardQMetadata
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

@@ -1360,6 +1360,7 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         self.sparse_logits = vllm_config.attention_config.indexer_sparse_logits
         self.candidate_indexer = False
         self.use_shardq = False
+        self.gather_shardq_topk = False
         # aiter's paged MXFP4 kernels write this cache and read it in place.
         self.rocm_mxfp4 = current_platform.is_rocm() and dsa_indexer_uses_fp4(
             vllm_config
@@ -1443,18 +1444,15 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         indexer_metadata: DeepseekV32IndexerMetadata,
     ) -> tuple[torch.Tensor, int]:
         """Select the positions in the order attention reads the top-k rows."""
-        gather = (
-            indexer_metadata.prefill.shardq_gather_indices
-            if indexer_metadata.prefill is not None
-            else None
+        # This fill bypasses the indexer, including its optional all-gather.
+        prefill = indexer_metadata.prefill
+        if prefill is not None and not self.gather_shardq_topk:
+            gather = prefill.shardq_gather_indices
+            if gather is not None:
+                return positions[gather], gather.numel()
+        return positions, (
+            indexer_metadata.num_decode_tokens + indexer_metadata.num_prefill_tokens
         )
-        if gather is None:
-            return (
-                positions,
-                indexer_metadata.num_decode_tokens
-                + indexer_metadata.num_prefill_tokens,
-            )
-        return positions[gather], gather.numel()
 
 
 class DeepseekV4Indexer(nn.Module):
