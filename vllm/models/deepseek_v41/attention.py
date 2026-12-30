@@ -5,7 +5,7 @@
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from functools import cached_property
+from functools import cache, cached_property
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import regex as re
@@ -79,7 +79,11 @@ from vllm.utils.multi_stream_utils import (
     execute_in_parallel,
     maybe_execute_in_parallel,
 )
-from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    AttentionMetadata,
+    subclass_attention_backend_with_overrides,
+)
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
     DeepseekV41IndexerBackend,
@@ -1340,6 +1344,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         return source.kv_cache
 
 
+@cache
+def _shardq_indexer_backend(backend: type[AttentionBackend]) -> type[AttentionBackend]:
+    # Attention groups share one builder. ShardQ rewrites its prefill chunks
+    # in local row order, so full-row indexers need a separate group.
+    return subclass_attention_backend_with_overrides("ShardQ", backend, {})
+
+
 class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
     def __init__(
         self,
@@ -1419,6 +1430,10 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
     def forward(self): ...
 
     def get_attn_backend(self) -> type[AttentionBackend]:
+        backend = self._get_indexer_backend()
+        return _shardq_indexer_backend(backend) if self.use_shardq else backend
+
+    def _get_indexer_backend(self) -> type[AttentionBackend]:
         if self.rocm_mxfp4:
             from vllm.v1.attention.backends.mla.rocm_paged_mxfp4_indexer import (
                 DeepseekV41RocmMxfp4IndexerBackend,
@@ -1446,7 +1461,7 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         """Select the positions in the order attention reads the top-k rows."""
         # This fill bypasses the indexer, including its optional all-gather.
         prefill = indexer_metadata.prefill
-        if prefill is not None and not self.gather_shardq_topk:
+        if prefill is not None and self.use_shardq and not self.gather_shardq_topk:
             gather = prefill.shardq_gather_indices
             if gather is not None:
                 return positions[gather], gather.numel()

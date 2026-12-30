@@ -401,8 +401,8 @@ class HopperIndexerCache(DeepseekV4IndexerCache):
     """The index K cache, with the SM90 metadata builder where it would
     take the stock dense-logits one."""
 
-    def get_attn_backend(self) -> type[AttentionBackend]:
-        backend = super().get_attn_backend()
+    def _get_indexer_backend(self) -> type[AttentionBackend]:
+        backend = super()._get_indexer_backend()
         if backend is DeepseekV41IndexerBackend:
             return HopperIndexerBackend
         return backend

@@ -11,6 +11,12 @@ from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm.config import set_current_vllm_config
 from vllm.models.deepseek_v41.attention import DeepseekV4IndexerCache
 from vllm.models.deepseek_v41.nvidia.pipeline import get_pipeline_boundaries
+from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.row_shard import (
+    RowShardedPrefillMetadata,
+)
+from vllm.models.deepseek_v41.nvidia.specialized_decode.hopper.indexer_metadata import (  # noqa: E501
+    HopperIndexerMetadataBuilder,
+)
 from vllm.models.deepseek_v41.shardq import (
     can_shard_topk,
     copy_shardq_out,
@@ -20,11 +26,15 @@ from vllm.models.deepseek_v41.sparse_mla import DeepseekV4FlashMLAMetadata
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerMetadataBuilder,
     DeepseekV32IndexerPrefillMetadata,
     upload_shardq_indices,
 )
 from vllm.v1.attention.ops.pcp import segment_token_ids, zigzag_partition
 from vllm.v1.attention.ops.shardq import ShardQMetadata
+from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu.attn_utils import get_kv_cache_layer_configs, init_attn_backend
 
 
 def _split(query_lens: list[int], rank: int = 0, decodes: int = 0):
@@ -104,8 +114,68 @@ def test_pipeline_topk_stays_in_batch_order():
         )
 
 
-@pytest.mark.parametrize("gather_topk", [False, True])
-def test_short_context_fill_follows_attention_layout(gather_topk):
+@pytest.fixture
+def indexer_config():
+    config = create_test_vllm_config()
+    config.cache_config.block_size = 128
+    config.attention_config.indexer_sparse_logits = False
+    with set_current_vllm_config(config):
+        yield config
+
+
+def test_indexer_metadata_isolated_by_row_layout(indexer_config):
+    config = indexer_config
+    # Two KV sources with identical cache specs, only one can shard top-k.
+    full, local = [
+        DeepseekV4IndexerCache(
+            128, torch.uint8, f"model.layers.{i}.indexer", config.cache_config, 2
+        )
+        for i in (2, 14)
+    ]
+    local.use_shardq = True
+    layers = get_kv_cache_layer_configs(config)
+    kv = KVCacheConfig(1, [], get_kv_cache_groups(config, layers))
+    (groups,), _, _ = init_attn_backend(kv, config, torch.device("cpu"))
+    layouts = {}
+    for group in groups:
+        builder = group.get_metadata_builder()
+        assert isinstance(builder, DeepseekV32IndexerMetadataBuilder)
+        layouts.update(dict.fromkeys(group.layer_names, builder.use_shardq))
+    assert layouts == {full.prefix: False, local.prefix: True}
+
+
+def test_hopper_does_not_shard_local_rows_twice(indexer_config):
+    device = torch.device("cpu")
+    batch = BatchSpec(seq_lens=[16384], query_lens=[4096])
+    cm = create_common_attn_metadata(batch, 128, device)
+    config = indexer_config
+    cache = DeepseekV4IndexerCache(128, torch.uint8, "indexer", config.cache_config, 2)
+    cache.use_shardq = True
+    builder = HopperIndexerMetadataBuilder(
+        cache.get_kv_cache_config(config).spec,
+        [cache.prefix],
+        config,
+        device,
+        block_table_width=cm.block_table_tensor.shape[1],
+    )
+    # The same large batch can fall back to full rows on an unsharded step.
+    full = builder.shard_prefill_rows(DeepseekV32IndexerPrefillMetadata([]), cm, 0, 4)
+    assert isinstance(full, RowShardedPrefillMetadata)
+    assert full.row_shard_sizes and sum(full.row_shard_sizes) == cm.num_actual_tokens
+    indices, _ = upload_shardq_indices(
+        _split(batch.query_lens), cm.query_start_loc_cpu, device
+    )
+    local = DeepseekV32IndexerPrefillMetadata([], shardq_gather_indices=indices)
+    assert builder.shard_prefill_rows(local, cm, 0, 4) is local
+
+
+@pytest.mark.parametrize(
+    "use_shardq,gather_topk,expected",
+    [(True, False, 256), (True, True, 1024), (False, False, 1024)],
+)
+def test_short_context_fill_follows_attention_layout(
+    indexer_config, use_shardq, gather_topk, expected
+):
     positions = torch.arange(1024)
     indices, _ = upload_shardq_indices(
         _split([1024]), torch.tensor([0, 1024]), torch.device("cpu")
@@ -122,16 +192,16 @@ def test_short_context_fill_follows_attention_layout(gather_topk):
             chunks=[], shardq_gather_indices=indices
         ),
     )
-    config = create_test_vllm_config()
-    with set_current_vllm_config(config):
-        cache = DeepseekV4IndexerCache(
-            128, torch.uint8, "indexer", config.cache_config, compress_ratio=2
-        )
-    cache.use_shardq = True
+    cache = DeepseekV4IndexerCache(
+        128, torch.uint8, "indexer", indexer_config.cache_config, compress_ratio=2
+    )
+    cache.use_shardq = use_shardq
     cache.gather_shardq_topk = gather_topk
     rows, num_tokens = cache.short_context_topk_rows(positions, metadata)
-    assert num_tokens == (1024 if gather_topk else 256)
-    torch.testing.assert_close(rows, positions if gather_topk else positions[indices])
+    assert num_tokens == expected
+    torch.testing.assert_close(
+        rows, positions if expected == 1024 else positions[indices]
+    )
     assert rows[-1] == 1023
 
 

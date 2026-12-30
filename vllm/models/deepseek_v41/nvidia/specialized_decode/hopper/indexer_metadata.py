@@ -25,6 +25,7 @@ from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
     DeepseekV32IndexerMetadataBuilder,
+    DeepseekV32IndexerPrefillMetadata,
     DeepseekV41IndexerBackend,
 )
 
@@ -70,29 +71,34 @@ class HopperIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         """The stock metadata, whose prefill rows split when their scoring
         work is large enough."""
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
-        prefill = metadata.prefill
-        if prefill is None or prefill.shardq_gather_indices is not None:
-            return metadata
         tp_size = self.vllm_config.parallel_config.tensor_parallel_size
-        if not prefill_row_sharding_supported(
+        if metadata.prefill is not None and prefill_row_sharding_supported(
             self.vllm_config, self.dcp_world_size, self.use_pcp, tp_size
         ):
-            return metadata
-        m = common_attn_metadata
-        num_decodes = metadata.num_decodes
+            metadata.prefill = self.shard_prefill_rows(
+                metadata.prefill, common_attn_metadata, metadata.num_decodes, tp_size
+            )
+        return metadata
+
+    def shard_prefill_rows(
+        self,
+        prefill: DeepseekV32IndexerPrefillMetadata,
+        m: CommonAttentionMetadata,
+        num_decodes: int,
+        tp_size: int,
+    ) -> DeepseekV32IndexerPrefillMetadata:
+        if prefill.shardq_gather_indices is not None:
+            return prefill
         # An upper bound for async-spec extend rows, exact for prefill rows.
         assert m.seq_lens_cpu_upper_bound is not None
         seq_lens_cpu = m.seq_lens_cpu_upper_bound[num_decodes:]
-        query_lens_cpu = torch.diff(
-            m.query_start_loc_cpu[num_decodes : num_decodes + metadata.num_prefills + 1]
-        )
-        metadata.prefill = RowShardedPrefillMetadata.of(
+        query_lens_cpu = torch.diff(m.query_start_loc_cpu[num_decodes : m.num_reqs + 1])
+        return RowShardedPrefillMetadata.of(
             prefill,
             prefill_row_shard(
                 seq_lens_cpu, query_lens_cpu, self.compress_ratio, tp_size
             ),
         )
-        return metadata
 
 
 class HopperIndexerBackend(DeepseekV41IndexerBackend):
