@@ -4,14 +4,18 @@ import typing
 from collections.abc import Callable, Iterable
 from functools import partial
 from itertools import islice
-from typing import Any
 
 import regex as re
 import torch
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm.config import ParallelGroup, VllmConfig, get_current_vllm_config_or_none
+from vllm.config import (
+    CUDAGraphMode,
+    ParallelGroup,
+    VllmConfig,
+    get_current_vllm_config_or_none,
+)
 from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import (
     get_pcp_group,
@@ -102,6 +106,8 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.attention.ops.shardq import allocate_shardq_buffers
+from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from ..common.engram import (
@@ -330,64 +336,6 @@ def _use_sequence_parallel(vllm_config: VllmConfig) -> bool:
         and parallel_config.tensor_parallel_size > 1
         and (moe_needs_token_sharded_input or parallel_config.data_parallel_size > 1)
     )
-
-
-def _finalize_shardq(layers: Iterable[nn.Module], enabled: bool) -> None:
-    """Apply the model-level ShardQ decision and allocate one workspace.
-
-    Each layer keeps its static `shardq_capable` (which also excludes the
-    candidate source/consumers); this applies the bounded-replay decision on
-    top.  A shared cache feeds one top-k layout to every main-batch consumer,
-    so a cache is enabled only when all of its main-batch consumers are;
-    disagreement disables the whole connected domain and falls back to the
-    head-sharded path.  Replay-only layers do not participate: their private
-    builders force the head-sharded path.
-    """
-    attentions: list[Any] = []
-    for layer in layers:
-        attn = getattr(layer, "attn", None)
-        if attn is None:
-            continue
-        set_enabled = getattr(attn, "set_shardq_enabled", None)
-        if set_enabled is None:
-            continue
-        set_enabled(enabled)
-        attentions.append(attn)
-
-    domains: dict[int, tuple[Any, list[Any]]] = {}
-    for attn in attentions:
-        if not getattr(attn, "shardq_main_batch", False):
-            continue
-        for cache in attn.shardq_shared_caches():
-            entry = domains.setdefault(id(cache), (cache, []))
-            entry[1].append(attn)
-
-    disabled = {
-        id(attn)
-        for attn in attentions
-        if getattr(attn, "shardq_main_batch", False) and not attn.use_shardq
-    }
-    changed = True
-    while changed:
-        changed = False
-        for _, users in domains.values():
-            if any(id(user) in disabled for user in users):
-                for user in users:
-                    if id(user) not in disabled:
-                        disabled.add(id(user))
-                        changed = True
-    for attn in attentions:
-        if id(attn) in disabled and attn.use_shardq:
-            attn.set_shardq_enabled(False)
-    for cache, users in domains.values():
-        cache.use_shardq = all(user.use_shardq for user in users)
-
-    workspace_allocator = next(
-        (attn.allocate_shardq_workspace for attn in attentions if attn.use_shardq),
-        None,
-    )
-    if workspace_allocator is not None:
-        workspace_allocator()
 
 
 def _shard_fused_wqa_wkv(vllm_config: VllmConfig) -> bool:
@@ -1152,22 +1100,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 self.end_layer - 1,
                 config.sliding_window,
             )
-        parallel_config = vllm_config.parallel_config
-        attention_pcp_size = parallel_config.for_group(
-            ParallelGroup.ATTENTION
-        ).prefill_context_parallel_size
-        shardq_requested = (
-            parallel_config.prefill_context_parallel_size == 1
-            and 1 < attention_pcp_size == parallel_config.tensor_parallel_size
-        )
-        shardq_enabled = shardq_requested and self.decoder_replay_layers is not None
-        _finalize_shardq(self.layers, shardq_enabled)
-        if shardq_requested and not shardq_enabled:
-            # ShardQ's token-sharded prefill is validated on the replay split
-            # only; without bounded replay, fall back to the head-sharded path.
-            logger.info_once(
-                "ShardQ disabled for DeepSeek-V4.1: SWA bounded replay is off."
-            )
+        self._init_shardq()
 
         # The n-gram hash needs a slot-keyed rolling store of compressed ids
         # (chunked prefill / decode lookback); key it off the first local
@@ -1630,6 +1563,64 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         for engram in engrams:
             engram.set_column_gather(all_gather_columns)
 
+    def _init_shardq(self) -> None:
+        config = self.vllm_config
+        parallel = config.parallel_config
+        pcp = parallel.for_group(ParallelGroup.ATTENTION).prefill_context_parallel_size
+        if parallel.prefill_context_parallel_size != 1 or not (
+            1 < pcp == parallel.tensor_parallel_size
+        ):
+            return
+        if self.decoder_replay_layers is None:
+            logger.info_once(
+                "ShardQ disabled for DeepSeek-V4.1: SWA bounded replay is off."
+            )
+            return
+        mode = config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
+        if (
+            not current_platform.is_device_capability_family(90)
+            or parallel.decode_context_parallel_size != 1
+            or config.attention_config.hisparse_config is not None
+            or mode.mixed_mode() == CUDAGraphMode.FULL
+        ):
+            return
+
+        # The compressed cache and its indexers share a KV source. All main
+        # batch users of that source must agree on the top-k row layout.
+        groups: dict[int, list[DeepseekV4FlashMLAAttention]] = {}
+        for layer in islice(self.layers, self.start_layer, self.decoder_replay_start):
+            attn = layer.attn
+            if not isinstance(attn, DeepseekV4FlashMLAAttention):
+                return
+            source = attn.kv_source_layer_id
+            key = attn.layer_id if source is None else source
+            groups.setdefault(key, []).append(attn)
+
+        enabled = None
+        for group in groups.values():
+            if any(
+                a.accepts_unnormed_unroped_query
+                or not is_quantized_kv_cache(a.kv_cache_dtype)
+                or 0 <= a.candidate_source_layer <= a.layer_id
+                for a in group
+            ):
+                continue
+            for attn in group:
+                attn.swa_cache_layer.use_shardq = True
+                if attn.indexer is not None:
+                    attn.indexer.k_cache.use_shardq = True
+            enabled = group[0]
+        if enabled is not None:
+            dtype = config.model_config.dtype
+            allocate_shardq_buffers(
+                config,
+                enabled.n_local_heads,
+                enabled.head_dim,
+                enabled.head_dim,
+                dtype,
+                dtype,
+            )
+
     def _decoder_replay_supported(self, vllm_config: VllmConfig, cut: int) -> bool:
         """Whether this rank may replay from layer `cut` on; warns when not."""
         parallel_config = vllm_config.parallel_config
@@ -2075,10 +2066,12 @@ class DeepseekV41LLMForCausalLM(
         for layer in islice(
             self.model.layers, self.model.start_layer, self.model.end_layer
         ):
-            attn = getattr(layer, "attn", None)
-            prepare = getattr(attn, "prepare_shardq_sink", None)
-            if prepare is not None:
-                prepare()
+            attn = layer.attn
+            if (
+                isinstance(attn, DeepseekV4FlashMLAAttention)
+                and attn.swa_cache_layer.use_shardq
+            ):
+                attn.prepare_shardq_sink()
         config = self.model.vllm_config
         if config.engram_config and config.engram_config.use_thp:
             engrams = [

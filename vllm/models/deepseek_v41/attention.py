@@ -81,6 +81,7 @@ from vllm.utils.multi_stream_utils import (
 )
 from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerMetadata,
     DeepseekV41IndexerBackend,
     dsa_indexer_uses_fp4,
     get_max_prefill_buffer_size,
@@ -1436,28 +1437,24 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
             return DeepseekV41SparseIndexerBackend
         return DeepseekV41IndexerBackend
 
-
-def _short_context_topk_rows(
-    positions: torch.Tensor,
-    indexer_metadata: Any,
-) -> tuple[torch.Tensor, int]:
-    """Positions the short-context top-k fill reads, and how many rows.
-
-    ShardQ keeps the step's decodes in place and packs this rank's tokens
-    after them, so the fill must use those compact rows' positions instead of
-    the batch's first rows.
-    """
-    gather = (
-        indexer_metadata.prefill.shardq_gather_indices
-        if indexer_metadata.prefill is not None
-        else None
-    )
-    if gather is None:
-        return (
-            positions,
-            indexer_metadata.num_decode_tokens + indexer_metadata.num_prefill_tokens,
+    def short_context_topk_rows(
+        self,
+        positions: torch.Tensor,
+        indexer_metadata: DeepseekV32IndexerMetadata,
+    ) -> tuple[torch.Tensor, int]:
+        """Select the positions in the order attention reads the top-k rows."""
+        gather = (
+            indexer_metadata.prefill.shardq_gather_indices
+            if indexer_metadata.prefill is not None
+            else None
         )
-    return positions[gather], gather.numel()
+        if gather is None:
+            return (
+                positions,
+                indexer_metadata.num_decode_tokens
+                + indexer_metadata.num_prefill_tokens,
+            )
+        return positions[gather], gather.numel()
 
 
 class DeepseekV4Indexer(nn.Module):
@@ -1721,7 +1718,9 @@ class DeepseekV4Indexer(nn.Module):
             cache_positions = positions
         attn_metadata = get_forward_context().attn_metadata
         if isinstance(attn_metadata, dict):
-            indexer_metadata = cast(Any, attn_metadata[self.k_cache.prefix])
+            indexer_metadata = cast(
+                DeepseekV32IndexerMetadata, attn_metadata[self.k_cache.prefix]
+            )
             if (
                 indexer_metadata.max_seq_len // self.compress_ratio <= self.topk_tokens
                 and not torch.cuda.is_current_stream_capturing()
@@ -1731,7 +1730,7 @@ class DeepseekV4Indexer(nn.Module):
                 if self.owns_k:
                     self._produce_k(cache_latent, cache_positions, rotary_emb)
                 assert self.topk_indices_buffer is not None
-                short_positions, num_tokens = _short_context_topk_rows(
+                short_positions, num_tokens = self.k_cache.short_context_topk_rows(
                     positions, indexer_metadata
                 )
                 if num_tokens > 0:

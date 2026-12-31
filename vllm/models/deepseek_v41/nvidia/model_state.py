@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import torch
@@ -877,12 +877,6 @@ class DeepseekV41ModelState(DefaultModelState):
                     group.kernel_block_size,
                     kv_cache_group=kv_cache_group,
                 )
-                # Replay only re-runs these layers on their window rows. Keep
-                # the builders' head-sharded path even when another layer of
-                # the model enables ShardQ.
-                for builder in copy.metadata_builders:
-                    if hasattr(builder, "use_shardq"):
-                        cast(Any, builder).use_shardq = False
                 copies.append(copy)
             own_groups.append(copies)
         return own_groups

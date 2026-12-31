@@ -71,11 +71,7 @@ class HopperIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         work is large enough."""
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
         prefill = metadata.prefill
-        if (
-            prefill is None
-            # ShardQ already gave this rank its own rows; do not split them again.
-            or prefill.shardq_gather_indices is not None
-        ):
+        if prefill is None or prefill.shardq_gather_indices is not None:
             return metadata
         tp_size = self.vllm_config.parallel_config.tensor_parallel_size
         if not prefill_row_sharding_supported(
