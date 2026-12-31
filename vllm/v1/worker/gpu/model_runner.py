@@ -761,7 +761,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
-        self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.extensible_kv_cache: ExtensibleKVCache | None = None
         if extensible:
             self.extensible_kv_cache = ExtensibleKVCache(
@@ -850,7 +849,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         if self.pcp_manager is not None:
             self.pcp_manager.set_block_tables(self.block_tables)
-            self.pcp_manager.set_attn_groups(self.attn_groups)
         self.ubatch_runner = maybe_build_ubatch_runner(
             self.vllm_config,
             self.device,
@@ -1551,16 +1549,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         prefill_runs_as_decode_np = None
         decode_graph_eligible = not has_prefill
-        pcp = self.pcp_manager
-        if has_prefill and (pcp is None or self.has_mamba_layers):
-            # A prompt tail with placeholder drafts needs rollback even when
-            # PCP partitions it as a prefill and disallows decode graphs.
+        if has_prefill and self.pcp_manager is None:
+            # One new prompt token over existing context (possibly padded with
+            # placeholder drafts) runs as a decode. PCP partitions prefill rows.
             num_new_tokens = num_scheduled_tokens
             if num_draft_tokens_np is not None:
                 num_new_tokens = num_new_tokens - num_draft_tokens_np
             one_token_ext = (num_new_tokens == 1) & (num_computed_prefill_tokens_np > 0)
             prefill_runs_as_decode_np = is_prefilling_np & one_token_ext
-            decode_graph_eligible = pcp is None and bool(
+            decode_graph_eligible = bool(
                 (prefill_runs_as_decode_np | ~is_prefilling_np).all()
             )
 
@@ -1821,17 +1818,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.num_reqs_after_padding
         )
         if valid_state_slots:
-            num_reqs = input_batch.num_reqs
-            state_tables = block_tables
-            if input_batch.pcp is not None and (view := input_batch.pcp.global_view):
-                state_tables = view.block_tables
-                num_reqs = view.batch.num_reqs
-
             state_slots = torch.arange(
-                1, num_reqs + 1, dtype=torch.int32, device=self.device
+                1, input_batch.num_reqs + 1, dtype=torch.int32, device=self.device
             )
-            for block_table in state_tables:
-                block_table[:num_reqs, 0].copy_(state_slots)
+            for block_table in block_tables:
+                block_table[: input_batch.num_reqs, 0].copy_(state_slots)
         slot_mappings = block_table_provider.get_dummy_slot_mappings(
             input_batch.num_tokens_after_padding
         )
@@ -2746,7 +2737,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.aux_output_connector.close()
         set_offloader(None)
         self.cudagraph_manager = None
-        self.pcp_manager = None
         self.fast_prefill = None
         self.pooling_runner = None
         if hasattr(self, "kv_caches"):

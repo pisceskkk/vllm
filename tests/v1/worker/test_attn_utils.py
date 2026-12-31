@@ -78,6 +78,7 @@ from vllm.v1.worker.gpu.attn_utils import (
     get_query_lens_mismatch_unsupported_backend,
 )
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.pcp_manager import PCPBatchMetadata
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import (
     AttentionGroup,
@@ -513,7 +514,7 @@ def test_build_attn_metadata_carries_pcp_layout(pcp_partitioned):
         block_tables=[torch.zeros(1, 4, dtype=torch.int32)],
         slot_mappings=torch.zeros(1, 8, dtype=torch.int64),
         kv_cache_config=kv_cache_config,
-        pcp_partitioned=pcp_partitioned,
+        pcp=PCPBatchMetadata() if pcp_partitioned else None,
     )
 
     assert attn_metadata == {"attn": "metadata"}

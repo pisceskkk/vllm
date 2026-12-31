@@ -47,12 +47,12 @@ from vllm.v1.worker.utils import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.attention.ops.pcp import PCPTokenLayout
     from vllm.v1.worker.gpu.block_table import BlockTables
     from vllm.v1.worker.gpu.cudagraph_utils import (
         BatchExecutionDescriptor,
         CudaGraphManager,
     )
+    from vllm.v1.worker.gpu.pcp_manager import PCPBatchMetadata
 
 logger = init_logger(__name__)
 
@@ -519,8 +519,7 @@ def build_attn_metadata(
     ubatch_idx: int = 0,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
-    pcp_partitioned: bool = False,
-    pcp: "PCPTokenLayout | None" = None,
+    pcp: "PCPBatchMetadata | None" = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
@@ -546,20 +545,32 @@ def build_attn_metadata(
     # so FULL graphs share the batch-level buffers.
     cached_metadata: dict[tuple[KVCacheSpec, type], Any] = {}
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
+    global_view = pcp.global_view if pcp is not None else None
     for i in range(num_kv_cache_groups):
         groups = groups_with_metadata_builders(attn_groups[i])
         if not groups:
             continue
+        whole_requests = (
+            global_view is not None
+            and groups[0].get_metadata_builder(ubatch_idx).needs_whole_requests
+        )
+        group_num_reqs = num_reqs
         block_table = block_tables[i]
         slot_mapping = slot_mappings[i]
+        if whole_requests:
+            group_num_reqs = global_view.batch.num_reqs
+            block_table = global_view.block_tables[i]
+            slot_mapping = global_view.slot_mappings[i]
         # Per-group causal for hybrid drafters (mixed SWA/full attention).
         group_causal = (
             causal if isinstance(causal, (bool, torch.Tensor)) else causal.get(i, True)
         )
 
         common_attn_metadata_extra_kwargs = (
-            model_specific_attn_metadata.get_extra_common_attn_kwargs(i, num_reqs)
+            model_specific_attn_metadata.get_extra_common_attn_kwargs(i, group_num_reqs)
             if model_specific_attn_metadata is not None
+            # Under PCP, it describes whole requests.
+            and (global_view is None or whole_requests)
             else {}
         )
         # Model-specific metadata (e.g. Mamba hybrid) may supply its own
@@ -585,8 +596,8 @@ def build_attn_metadata(
             block_table_tensor=block_table,
             slot_mapping=slot_mapping,
             causal=group_causal,
-            pcp_partitioned=pcp_partitioned,
-            pcp=pcp,
+            pcp_partitioned=pcp is not None,
+            pcp=global_view.layout if global_view is not None else None,
             dcp_local_seq_lens=dcp_local_seq_lens,
             dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
             positions=positions,
@@ -597,6 +608,8 @@ def build_attn_metadata(
             _token_to_req_indices_cache=token_to_req_indices,
             **common_attn_metadata_extra_kwargs,
         )
+        if whole_requests:
+            common_attn_metadata = global_view.with_whole_requests(common_attn_metadata)
 
         for attn_group in groups:
             attn_metadata_builder = attn_group.get_metadata_builder(ubatch_idx)
@@ -619,7 +632,7 @@ def build_attn_metadata(
                 attn_metadata_extra_kwargs = (
                     model_specific_attn_metadata.get_extra_attn_kwargs(
                         attn_metadata_builder,
-                        num_reqs,
+                        group_num_reqs,
                     )
                     if model_specific_attn_metadata is not None
                     else {}
@@ -631,5 +644,6 @@ def build_attn_metadata(
                 cached_metadata[reuse_key] = metadata
             for layer_name in attn_group.layer_names:
                 attn_metadata[layer_name] = metadata
-        token_to_req_indices = common_attn_metadata._token_to_req_indices_cache
+        if not whole_requests:
+            token_to_req_indices = common_attn_metadata._token_to_req_indices_cache
     return attn_metadata

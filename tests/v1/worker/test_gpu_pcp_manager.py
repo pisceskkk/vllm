@@ -67,10 +67,9 @@ def _make_capture_manager(
         shard_decode_requests=False,
         max_num_reqs=4,
         max_num_tokens=8,
+        needs_global_view=needs_global_view,
     )
     manager.set_block_tables(block_tables)
-    backend = SimpleNamespace(uses_global_pcp_batch=needs_global_view)
-    manager.set_attn_groups([[SimpleNamespace(backend=backend)]])
     return manager, block_tables
 
 
@@ -347,7 +346,6 @@ def test_hybrid_pcp_restores_causal_rows_across_capture_and_replay(dist_init, pc
     batch = InputBatch.make_dummy(1, 7, buffers, is_prefill=True, is_padding=False)
     batch.input_ids.copy_(torch.arange(7))
     local = manager.partition_batch(batch, _profile_desc(batch))
-    assert local.pcp.global_view.attn_groups is captured.pcp.global_view.attn_groups
     rank_rows = torch.tensor([[0, 1, 6, 0], [2, 3, 4, 5]])
     assert local.input_ids.tolist() == rank_rows[pcp_rank].tolist()
     # The captured views share the sampling and partition indices on replay.
@@ -491,6 +489,7 @@ def test_profile_partition_shards_prefill_chunks_per_rank(monkeypatch, pcp_rank)
         shard_decode_requests=False,
         max_num_reqs=4,
         max_num_tokens=8,
+        needs_global_view=True,
     )
     dummy = InputBatch.make_dummy(
         num_reqs=2,

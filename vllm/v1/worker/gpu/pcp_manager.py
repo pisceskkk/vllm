@@ -1,16 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 
-from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config import CUDAGraphMode, ParallelGroup, VllmConfig
 from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.attention.ops.pcp import (
     PCPTokenLayout,
@@ -25,34 +26,11 @@ from vllm.v1.worker.gpu.input_batch import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
-    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-    from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
-    from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
-
-
-class PCPAttentionGroups:
-    """Split backends by token order while preserving KV cache group indices."""
-
-    def __init__(self, groups: list[list["AttentionGroup"]]) -> None:
-        self.source = groups
-        self.local_groups: list[list[AttentionGroup]] = [[] for _ in groups]
-        self.global_groups: list[list[AttentionGroup]] = [[] for _ in groups]
-        for i, backends in enumerate(groups):
-            for group in backends:
-                if group.backend.uses_global_pcp_batch:
-                    self.global_groups[i].append(group)
-                else:
-                    self.local_groups[i].append(group)
-
-    def for_batch(self, groups: list[list["AttentionGroup"]]) -> "PCPAttentionGroups":
-        # Profiling can temporarily filter out Mamba layers.
-        return self if groups is self.source else PCPAttentionGroups(groups)
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,53 +39,32 @@ class PCPGlobalBatch:
 
     batch: InputBatch
     layout: PCPTokenLayout
-    attn_groups: PCPAttentionGroups
     block_tables: tuple[torch.Tensor, ...]
     slot_mappings: torch.Tensor
 
-    def prepare_attn(
-        self,
-        state: "DefaultModelState",
-        local_batch: InputBatch,
-        cudagraph_mode: CUDAGraphMode,
-        block_tables: tuple[torch.Tensor, ...],
-        slot_mappings: torch.Tensor,
-        attn_groups: list[list["AttentionGroup"]],
-        kv_cache_config: "KVCacheConfig",
-        for_capture: bool,
-        ubatch_idx: int,
-        model_specific_attn_metadata: "ModelSpecificAttnMetadata | None" = None,
-    ) -> dict[str, Any]:
-        from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-
-        groups = self.attn_groups.for_batch(attn_groups)
-        # Only the original requests may update recurrent state.
-        local = DefaultModelState.prepare_attn_for_batch(
-            state,
-            local_batch,
-            cudagraph_mode,
-            block_tables,
-            slot_mappings,
-            groups.local_groups,
-            kv_cache_config,
-            for_capture=for_capture,
-            ubatch_idx=ubatch_idx,
-            pcp_layout=self.layout,
+    def with_whole_requests(
+        self, common_attn_metadata: CommonAttentionMetadata
+    ) -> CommonAttentionMetadata:
+        """Replace this rank's rows with the requests they were split from."""
+        batch = self.batch
+        num_reqs = batch.num_reqs
+        seq_lens_cpu_upper_bound = batch.seq_lens_cpu_upper_bound[:num_reqs]
+        return common_attn_metadata.replace(
+            query_start_loc=batch.query_start_loc[: num_reqs + 1],
+            query_start_loc_cpu=torch.from_numpy(
+                batch.query_start_loc_np[: num_reqs + 1]
+            ),
+            seq_lens=batch.seq_lens[:num_reqs],
+            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+            max_seq_len=int(seq_lens_cpu_upper_bound.max()),
+            num_reqs=num_reqs,
+            num_actual_tokens=batch.num_tokens,
+            max_query_len=int(batch.num_scheduled_tokens.max()),
+            positions=batch.positions,
+            req_idx=batch.idx_mapping_np,
+            pcp_partitioned=False,
+            _token_to_req_indices_cache=None,
         )
-        metadata = state.prepare_attn_for_batch(
-            self.batch,
-            cudagraph_mode,
-            self.block_tables,
-            self.slot_mappings,
-            groups.global_groups,
-            kv_cache_config,
-            for_capture=for_capture,
-            ubatch_idx=ubatch_idx,
-            model_specific_attn_metadata=model_specific_attn_metadata,
-            pcp_layout=self.layout,
-        )
-        metadata.update(local)
-        return metadata
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +109,7 @@ class PCPManager:
         dcp_rank: int = 0,
         cp_interleave: int = 1,
         moe_gathers_tokens: bool = False,
+        needs_global_view: bool = False,
     ) -> None:
         self.pcp_world_size = pcp_world_size
         self.pcp_rank = pcp_rank
@@ -185,24 +143,17 @@ class PCPManager:
         self._max_num_local_reqs = max_num_local_reqs
         self._max_num_tokens = max_num_tokens
         self._global_view_indices: tuple[torch.Tensor, torch.Tensor] | None = None
-        self.set_block_tables(block_tables)
-
-    def set_attn_groups(self, groups: list[list["AttentionGroup"]]) -> None:
-        self._attn_groups = PCPAttentionGroups(groups)
-        if not any(self._attn_groups.global_groups):
-            self._global_view_indices = None
-            return
-        # Reserve stable restore and gather indices for PIECEWISE graph replay.
-        if self._global_view_indices is None:
-            assert self._max_num_tokens is not None
+        if needs_global_view:
+            # Reserve stable restore and gather indices for PIECEWISE graph replay.
+            assert max_num_tokens is not None
             restore = torch.empty(
-                self._max_num_tokens * self.pcp_world_size,
-                dtype=torch.long,
-                device=self.device,
+                max_num_tokens * pcp_world_size, dtype=torch.long, device=device
             )
             self._global_view_indices = restore, torch.empty_like(restore)
+        self.set_block_tables(block_tables)
 
     def set_block_tables(self, block_tables: BlockTables | None) -> None:
+        """Attach the KV block tables, which only exist after KV cache init."""
         self._block_tables = block_tables
         if block_tables is not None:
             self.cp_interleave = block_tables.cp_interleave
@@ -463,10 +414,10 @@ class PCPManager:
     def _global_view(
         self, batch: InputBatch, local_tokens: int, *, dummy: bool = False
     ) -> PCPGlobalBatch | None:
-        if self._global_view_indices is None:
+        # Memory profiling runs before the KV cache exists.
+        if self._global_view_indices is None or self._block_tables is None:
             return None
         assert self._global_batch_slot_mappings is not None
-        assert self._block_tables is not None
         restore_buffer, gather_buffer = self._global_view_indices
         restore = restore_buffer[: local_tokens * self.pcp_world_size]
         if dummy:
@@ -477,10 +428,19 @@ class PCPManager:
             assert self._local_gather_idx is not None
             local = self._local_gather_idx
             restore[batch.num_tokens :].zero_()
+            # A one-token prompt tail can carry placeholder drafts, which only
+            # the decode path can roll back.
+            num_new_tokens = batch.num_scheduled_tokens
+            if batch.num_draft_tokens_per_req is not None:
+                num_new_tokens = num_new_tokens - batch.num_draft_tokens_per_req
+            batch.prefill_runs_as_decode_np = (
+                batch.is_prefilling_np
+                & (num_new_tokens == 1)
+                & (batch.num_computed_prefill_tokens_np > 0)
+            )
         n = batch.num_reqs
         return PCPGlobalBatch(
             batch=batch,
-            attn_groups=self._attn_groups,
             layout=PCPTokenLayout(
                 restore_indices=restore,
                 local_indices=local,
@@ -978,4 +938,7 @@ def maybe_build_pcp_manager(
         cp_interleave=parallel_config.cp_kv_cache_interleave_size,
         # Without EP all2all kernels, MoERunner all-gathers PCP tokens to route.
         moe_gathers_tokens=not parallel_config.enable_expert_parallel,
+        needs_global_view=(
+            ParallelGroup.MAMBA in parallel_config.tensor_parallel_group_sizes
+        ),
     )
