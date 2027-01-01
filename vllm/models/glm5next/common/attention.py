@@ -11,12 +11,13 @@ from transformers import Glm5NextTextConfig
 
 from vllm.config import (
     CacheConfig,
+    ParallelGroup,
     VllmConfig,
 )
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
-from vllm.logger import init_logger
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -39,7 +40,6 @@ from vllm.model_executor.models.deepseek_v2 import (
     yarn_get_mscale,
 )
 from vllm.model_executor.utils import maybe_disable_graph_partition, refill_derived
-from vllm.models.glm5next.nvidia.ops.kpool_compress import fwht128_quant_fp8
 from vllm.models.glm5next.sparse_indexer import SparseAttnIndexerKpool
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, next_power_of_2
@@ -51,7 +51,10 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-logger = init_logger(__name__)
+if current_platform.is_rocm():
+    from vllm.models.glm5next.amd.ops.kpool_compress import fwht128_quant_fp8
+else:
+    from vllm.models.glm5next.nvidia.ops.kpool_compress import fwht128_quant_fp8
 
 # Shared torch.compile config for the indexer's small-kernel leaves. The MLA
 # indexer runs under breakable-CG (CompilationMode.NONE), which blocks FX-graph
@@ -63,14 +66,6 @@ _INDEXER_COMPILE = dict(
     backend=current_platform.simple_compile_backend,
     options=maybe_disable_graph_partition(current_platform.simple_compile_backend),
 )
-
-
-@torch.compile(**_INDEXER_COMPILE)
-def _fused_indexer_k_norm(
-    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, dim: int, eps: float
-) -> torch.Tensor:
-    # Fuse fp32 cast + layer_norm + cast-back (was 3 kernels) into one.
-    return F.layer_norm(x.float(), (dim,), weight, bias, eps).type_as(x)
 
 
 @torch.compile(**_INDEXER_COMPILE)
@@ -155,6 +150,9 @@ class Glm5NextTailCache(DeepseekV32IndexerCache):
     entry, which lives in `Glm5NextIndexerCache`.
     """
 
+    # The ring follows whole requests even when query scoring is partitioned.
+    parallel_group = ParallelGroup.MAMBA
+
     def __init__(
         self,
         *,
@@ -187,6 +185,7 @@ class Glm5NextTailCache(DeepseekV32IndexerCache):
         spec = AttentionSpec(
             block_size=ring,
             num_kv_heads=2,
+            max_tp_shards=1,
             head_size=self.head_dim,
             head_size_v=0,
             dtype=torch.bfloat16,
@@ -252,6 +251,11 @@ class Indexer(nn.Module):
         self.n_head = config.index_n_heads  # 64
         self.head_dim = config.index_head_dim  # 128
         self.rope_dim = config.qk_rope_head_dim  # 64
+        pc = vllm_config.parallel_config
+        if pc.prefill_context_parallel_size > 1 and (
+            not current_platform.is_cuda() or pc.max_dcp_size > 1
+        ):
+            raise NotImplementedError("Kpool PCP requires CUDA and DCP=1.")
         self.index_kpool = config.index_kpool
         self.q_lora_rank = q_lora_rank  # 1536
 
@@ -345,9 +349,9 @@ class Indexer(nn.Module):
 
         k, weights = self.wk_weights_proj(hidden_states)
 
-        k = _fused_indexer_k_norm(
-            k, self.k_norm.weight, self.k_norm.bias, self.head_dim, self.k_norm.eps
-        )
+        # Replicated keys must agree across TP ranks. Inductor autotuning can
+        # select different reduction orders, changing near-tie pool selections.
+        k = self.k_norm(k)
 
         if self.rope_dim > 0:
             q_pe, q_nope = torch.split(
@@ -412,6 +416,10 @@ class Indexer(nn.Module):
             index_kpool=self.index_kpool,
             positions=positions,
         )
+
+
+class Glm5NextSparseMLA(MLAAttention):
+    supports_sparse_pcp_cudagraph = True
 
 
 class Glm5NextMLAAttention(nn.Module):
@@ -596,6 +604,7 @@ class Glm5NextMLAAttention(nn.Module):
             indexer=self.indexer,
             indexer_rotary_emb=self.indexer_rope_emb,
             is_sparse=self.is_v32,
+            mla_attention_cls=Glm5NextSparseMLA if self.is_v32 else MLAAttention,
             topk_indices_buffer=topk_indices_buffer,
         )
 

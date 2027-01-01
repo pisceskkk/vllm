@@ -55,7 +55,12 @@ def _packed_a2a_reference(
         .contiguous()
         .float()
     )
-    lses = cp_attn_lse.view(B, world_size, h_per_rank).permute(1, 0, 2).contiguous()
+    lses = (
+        cp_attn_lse.view(B, world_size, h_per_rank)
+        .permute(1, 0, 2)
+        .contiguous()
+        .float()
+    )
     return _lse_weighted_combine(
         outputs,
         lses,
@@ -163,6 +168,7 @@ class TestLSEWeightedCombine:
         lses = torch.randn(1, 2, 4)
 
         result = _lse_weighted_combine(outputs, lses)
+        assert isinstance(result, torch.Tensor)
 
         assert result.shape == (2, 4, 8)
         torch.testing.assert_close(result, outputs.squeeze(0), rtol=1e-5, atol=1e-5)
@@ -186,6 +192,7 @@ class TestLSEWeightedCombine:
         )
 
         result = _lse_weighted_combine(outputs, lses)
+        assert isinstance(result, torch.Tensor)
 
         expected = (outputs[0] + outputs[1]) / 2
         assert result.shape == (B, H, D)
@@ -210,6 +217,7 @@ class TestLSEWeightedCombine:
         )
 
         result = _lse_weighted_combine(outputs, lses)
+        assert isinstance(result, torch.Tensor)
 
         assert result.shape == (B, H, D)
         torch.testing.assert_close(result, outputs[1], atol=1e-5, rtol=1e-5)
@@ -573,7 +581,7 @@ def _distributed_packed_a2a_worker(env: dict[str, str]) -> None:
         lses = torch.stack(
             [t[:, rank * h_per_rank : (rank + 1) * h_per_rank] for t in gathered_lse],
             dim=0,
-        )
+        ).float()
         from vllm.v1.attention.ops.dcp import _lse_weighted_combine
 
         expected_out, expected_lse = _lse_weighted_combine(
@@ -725,47 +733,138 @@ def test_dcp_group_ranks_match_collective_order(
     rank's LSE in the DCP merge) disagrees with the all-gathered layout."""
     from types import SimpleNamespace
 
-    from vllm.config import set_current_vllm_config
-    from vllm.distributed import parallel_state
-
     world_size = tp_size * pcp_size
+    group_sizes = (tp_size, dcp_size) == (4, 2)
     config = SimpleNamespace(
         model_config=None,
-        parallel_config=ParallelConfig(distributed_executor_backend="mp"),
+        parallel_config=ParallelConfig(
+            distributed_executor_backend="mp",
+            tensor_parallel_size=tp_size,
+            prefill_context_parallel_size=pcp_size,
+            decode_context_parallel_size=dcp_size,
+            tensor_parallel_group_sizes={"q_proj": 2} if group_sizes else {},
+            prefill_context_parallel_group_sizes=(
+                {"attention": 2} if group_sizes else {}
+            ),
+        ),
         engram_config=None,
     )
-    for name in ("_TP", "_ETP", "_ENGRAM_DP", "_DCP", "_PCP", "_PP", "_DP"):
-        monkeypatch.setattr(parallel_state, name, None)
-    monkeypatch.setattr(parallel_state, "_EP", None)
-    monkeypatch.setattr(parallel_state, "_EPLB", None)
-    monkeypatch.setattr(parallel_state, "_WORLD", SimpleNamespace(local_rank=0))
-    monkeypatch.setattr(dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(dist, "get_world_size", lambda: world_size)
-    monkeypatch.setattr(dist, "get_rank", lambda: 0)
-    monkeypatch.setattr(parallel_state, "get_node_count", lambda: 1)
-
-    groups: dict[str, list[list[int]]] = {}
-
-    def make_group(group_ranks, *args, group_name: str, **kwargs):
-        groups[group_name] = group_ranks
-        ranks = next(ranks for ranks in group_ranks if 0 in ranks)
-        return SimpleNamespace(ranks=ranks, rank_in_group=0, world_size=len(ranks))
-
-    monkeypatch.setattr(parallel_state, "init_model_parallel_group", make_group)
-    with set_current_vllm_config(config):
-        parallel_state.initialize_model_parallel(
-            tensor_model_parallel_size=tp_size,
-            prefill_context_model_parallel_size=pcp_size,
-            decode_context_model_parallel_size=dcp_size,
-            backend="gloo",
-        )
-
+    groups = _init_parallel_groups(monkeypatch, config)
     dcp_groups = groups["dcp"]
     assert all(len(ranks) == dcp_size for ranks in dcp_groups)
     assert all(ranks == sorted(ranks) for ranks in dcp_groups)
     assert sorted(r for ranks in dcp_groups for r in ranks) == list(range(world_size))
     if pcp_size > 1 and dcp_size == pcp_size:
         assert dcp_groups == groups["pcp"]
+    if group_sizes:
+        # Adjacent ranks hold the same query shard, and split each prefill.
+        assert groups["tp.q_proj"] == [[0, 2], [1, 3]]
+        assert groups["pcp.attention"] == [[0, 1], [2, 3]]
+
+
+def _init_parallel_groups(monkeypatch, config, rank=0):
+    from types import SimpleNamespace
+
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed import parallel_state
+
+    pc = config.parallel_config
+    world_size = pc.world_size
+    for name in (
+        "_TP",
+        "_PP_SINGLE_STAGE",
+        "_PP_BROADCAST",
+        "_ETP",
+        "_ENGRAM_DP",
+        "_DCP",
+        "_PCP",
+        "_PP",
+        "_DP",
+    ):
+        monkeypatch.setattr(parallel_state, name, None)
+    monkeypatch.setattr(parallel_state, "_EP", None)
+    monkeypatch.setattr(parallel_state, "_EPLB", None)
+    monkeypatch.setattr(parallel_state, "_QUERIED_GROUPS", set())
+    monkeypatch.setattr(parallel_state, "_TP_BY_GROUP", {})
+    monkeypatch.setattr(parallel_state, "_PCP_BY_GROUP", {})
+    monkeypatch.setattr(parallel_state, "_WORLD", SimpleNamespace(local_rank=0))
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: world_size)
+    monkeypatch.setattr(dist, "get_rank", lambda: rank)
+    monkeypatch.setattr(parallel_state, "get_node_count", lambda: 1)
+
+    groups: dict[str, list[list[int]]] = {}
+
+    def make_group(group_ranks, *args, group_name: str, **kwargs):
+        groups[group_name] = group_ranks
+        ranks = next(ranks for ranks in group_ranks if rank in ranks)
+        return SimpleNamespace(
+            rank=rank,
+            ranks=ranks,
+            rank_in_group=ranks.index(rank),
+            world_size=len(ranks),
+        )
+
+    monkeypatch.setattr(parallel_state, "init_model_parallel_group", make_group)
+    with set_current_vllm_config(config):
+        parallel_state.initialize_model_parallel(
+            pipeline_model_parallel_size=pc.pipeline_parallel_size,
+            tensor_model_parallel_size=pc.tensor_parallel_size,
+            prefill_context_model_parallel_size=pc.prefill_context_parallel_size,
+            decode_context_model_parallel_size=pc.decode_context_parallel_size,
+            backend="gloo",
+        )
+
+    return groups
+
+
+@pytest.mark.parametrize("override", [None, "tp", "pcp"])
+def test_unused_mamba_parallel_group(monkeypatch, override):
+    from tests.config_utils import create_test_vllm_config
+    from vllm.distributed.parallel_state import check_parallel_groups_used
+    from vllm.model_executor.models.config import HybridAttentionMambaModelConfig
+
+    config = create_test_vllm_config()
+    config.parallel_config = ParallelConfig(
+        distributed_executor_backend="mp",
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=2,
+        tensor_parallel_group_sizes={"mamba": 4} if override == "tp" else {},
+        prefill_context_parallel_group_sizes={"mamba": 1} if override == "pcp" else {},
+    )
+    HybridAttentionMambaModelConfig.verify_and_update_config(config)
+    groups = _init_parallel_groups(monkeypatch, config)
+    assert groups["tp.mamba"] == [[0, 1, 2, 3]]
+    assert groups["pcp.mamba"] == [[0], [1], [2], [3]]
+    model = torch.nn.Identity()
+    if override is None:
+        check_parallel_groups_used(model, config.parallel_config)
+    else:
+        with pytest.raises(ValueError, match="No layer uses -tp.mamba 4"):
+            check_parallel_groups_used(model, config.parallel_config)
+
+
+@pytest.mark.parametrize("tp,pcp", [(2, 1), (1, 2), (2, 2)])
+def test_mamba_group_stays_within_pipeline_stage(monkeypatch, tp, pcp):
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import ParallelGroup
+    from vllm.distributed import get_pcp_group, get_tp_group
+    from vllm.model_executor.models.config import HybridAttentionMambaModelConfig
+
+    config = create_test_vllm_config()
+    config.parallel_config = ParallelConfig(
+        distributed_executor_backend="mp",
+        tensor_parallel_size=tp,
+        pipeline_parallel_size=2,
+        prefill_context_parallel_size=pcp,
+    )
+    HybridAttentionMambaModelConfig.verify_and_update_config(config)
+    size = tp * pcp
+    _init_parallel_groups(monkeypatch, config, rank=size + 1)
+    group = get_tp_group(ParallelGroup.MAMBA)
+    assert group.ranks == list(range(size, 2 * size))
+    assert group.rank_in_group == 1
+    assert get_pcp_group(ParallelGroup.MAMBA).world_size == 1
 
 
 if __name__ == "__main__":

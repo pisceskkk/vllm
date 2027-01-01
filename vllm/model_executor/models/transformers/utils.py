@@ -19,6 +19,7 @@
 import inspect
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from itertools import chain
 from operator import attrgetter
 from pathlib import Path
@@ -33,6 +34,7 @@ from typing import (
     get_origin,
 )
 
+import regex as re
 import torch
 from torch import nn
 from transformers import AutoModel
@@ -119,6 +121,14 @@ Style = Literal[
 ]
 
 
+def get_tp_style(tp_plan: dict[str, Style], name: str) -> Style:
+    """The tensor parallel style of the linear `name` in `tp_plan`.
+
+    Linears the plan doesn't cover are replicated: some weight loaders expect all
+    linear layers to inherit `LinearBase`, so they are not left as `nn.Linear`."""
+    return next((s for p, s in tp_plan.items() if re.match(p, name)), "replicate")
+
+
 def replace_linear_class(
     linear: nn.Linear,
     style: Style = "replicate",
@@ -141,22 +151,21 @@ def replace_linear_class(
     if not isinstance(style, str):
         raise ValueError(f"Unsupported parallel style type {type(style)}, expected str")
 
-    vllm_linear_cls, vllm_linear_kwargs = {
-        "colwise": (ColumnParallelLinear, {}),
-        "rowwise": (RowParallelLinear, {}),
-        "replicate": (ReplicatedLinear, {}),
-        "colwise_gather_output": (ColumnParallelLinear, {"gather_output": True}),
-        "rowwise_split_input": (RowParallelLinear, {"input_is_parallel": False}),
-    }.get(style, (ReplicatedLinear, {}))
+    make_linear = {
+        "colwise": ColumnParallelLinear,
+        "rowwise": RowParallelLinear,
+        "replicate": ReplicatedLinear,
+        "colwise_gather_output": partial(ColumnParallelLinear, gather_output=True),
+        "rowwise_split_input": partial(RowParallelLinear, input_is_parallel=False),
+    }.get(style, ReplicatedLinear)
 
-    return vllm_linear_cls(
+    return make_linear(
         input_size=linear.in_features,
         output_size=linear.out_features,
         bias=linear.bias is not None,
         quant_config=quant_config,
         prefix=prefix,
         return_bias=False,
-        **vllm_linear_kwargs,
     )
 
 
@@ -474,7 +483,7 @@ class _PreambleDone(Exception):
 
 @torch.no_grad()
 def decoder_mutates_inputs_embeds(
-    model: nn.Module, first_layer: nn.Module, hidden_size: int, uses_mrope: bool
+    model: nn.Module, first_layer: nn.Module, hidden_size: int, mrope_num_dims: int
 ) -> bool:
     """Whether `model`'s pre-layer code modifies `inputs_embeds` in place.
 
@@ -486,8 +495,8 @@ def decoder_mutates_inputs_embeds(
 
     inputs_embeds = torch.zeros(1, 1, hidden_size)
     position_ids = torch.zeros(1, 1, dtype=torch.long)
-    if uses_mrope:
-        position_ids = position_ids.expand(3, 1, 1)
+    if mrope_num_dims:
+        position_ids = position_ids.expand(mrope_num_dims, 1, 1)
     handle = first_layer.register_forward_pre_hook(stop)
     try:
         model(

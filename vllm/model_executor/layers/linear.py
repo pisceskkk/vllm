@@ -10,11 +10,13 @@ import torch
 from torch.nn.parameter import Parameter
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config import ParallelGroup, get_current_vllm_config_or_none
 from vllm.distributed import (
+    GroupCoordinator,
     divide,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group_override,
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -467,10 +469,10 @@ class ColumnParallelLinear(LinearBase):
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: If true, weights matrix won't be sharded through tp rank.
         tp_rank: Override the tensor-parallel rank used for sharding. Defaults to
-            the global TP rank. Used to shard at a coarser granularity than one
-            shard per rank (see `DCPGroupColumnParallelLinear`).
+            the global TP rank.
         tp_size: Override the tensor-parallel world size used for sharding.
             Defaults to the global TP world size.
+        tp_group: Override the group for sharding and output gathering.
 
     """
 
@@ -491,7 +493,11 @@ class ColumnParallelLinear(LinearBase):
         disable_tp: bool = False,
         tp_rank: int | None = None,
         tp_size: int | None = None,
+        tp_group: GroupCoordinator | None = None,
     ):
+        if tp_group is not None:
+            assert tp_rank is None and tp_size is None and not disable_tp
+            tp_rank, tp_size = tp_group.rank_in_group, tp_group.world_size
         # Divide the weight matrix along the last dimension.
         if disable_tp:
             self.tp_rank, self.tp_size = 0, 1
@@ -529,6 +535,7 @@ class ColumnParallelLinear(LinearBase):
 
         self._maybe_allow_fp8_block_shape_mismatch()
         self.gather_output = gather_output
+        self.tp_group = tp_group
 
         from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 
@@ -636,7 +643,11 @@ class ColumnParallelLinear(LinearBase):
 
         if self.gather_output and self.tp_size > 1:
             # All-gather across the partitions.
-            output = tensor_model_parallel_all_gather(output_parallel)
+            output = (
+                self.tp_group.all_gather(output_parallel, dim=-1)
+                if self.tp_group is not None
+                else tensor_model_parallel_all_gather(output_parallel)
+            )
         else:
             output = output_parallel
 
@@ -652,47 +663,6 @@ class ColumnParallelLinear(LinearBase):
         s += f", tp_size={self.tp_size}"
         s += f", gather_output={self.gather_output}"
         return s
-
-
-class DCPGroupColumnParallelLinear(ColumnParallelLinear):
-    """Column-parallel linear whose weight is sharded across DCP groups.
-
-    With Decode Context Parallelism (DCP) the KV cache is sharded across a DCP
-    group, so MLA decode must attend the group's full head set. This layer shards
-    its output across DCP *groups* (effective tp size `tp_size //
-    dcp_world_size`) rather than across every rank, so each rank in a group
-    holds the whole group's heads, letting decode skip the query all-gather.
-
-    `forward` returns the group's full head set. `_local_view`
-    extracts this rank's TP shard for prefill.
-    """
-
-    def __init__(self, *args, **kwargs):
-        dcp_world_size = (
-            get_current_vllm_config().parallel_config.decode_context_parallel_size
-        )
-        rank = get_tensor_model_parallel_rank()
-        world_size = get_tensor_model_parallel_world_size()
-        self.group_size = max(dcp_world_size, 1)
-        self.qrep_active = self.group_size > 1
-        self.rank_in_group = rank % self.group_size
-        super().__init__(
-            *args,
-            **kwargs,
-            tp_rank=rank // self.group_size,
-            tp_size=world_size // self.group_size,
-        )
-
-    def _local_view(self, out: torch.Tensor) -> torch.Tensor:
-        """Slice this rank's tp head shard from a group-heads output.
-
-        `out` is head-shaped, i.e. `(..., group_heads, head_dim)`.
-        """
-        if self.group_size == 1:
-            return out
-        n = out.shape[-2] // self.group_size
-        start = self.rank_in_group * n
-        return out[..., start : start + n, :].contiguous()
 
 
 class StackedColumnParallelLinear(ColumnParallelLinear):
@@ -777,6 +747,7 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
                     will be treated as a "Replicated" MergedLinear.
         padding_size: Extra output rows on each TP rank, appended after the
             real output_sizes. These rows are zeroed and are not checkpoint shards.
+        tp_group: Override the group for sharding and output gathering.
 
     """
 
@@ -794,10 +765,15 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         padding_size: int = 0,
+        tp_group: GroupCoordinator | None = None,
     ):
         self.padding_size = padding_size
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
+        if tp_group is not None:
+            self.tp_size = tp_group.world_size
+        else:
+            self.tp_size = (
+                get_tensor_model_parallel_world_size() if not disable_tp else 1
+            )
         self.output_sizes = output_sizes
         if padding_size:
             self.output_sizes = output_sizes + [padding_size * self.tp_size]
@@ -815,6 +791,7 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_group=tp_group,
         )
         if padding_size:
             for param in (self.weight, self.bias):
@@ -1136,6 +1113,7 @@ class QKVParallelLinear(StackedColumnParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         v_head_size: int | None = None,
+        parallel_group: ParallelGroup | None = None,
     ):
         self.hidden_size = hidden_size
         self.head_size = head_size
@@ -1146,6 +1124,9 @@ class QKVParallelLinear(StackedColumnParallelLinear):
         self.total_num_kv_heads = total_num_kv_heads
         # Divide the weight matrix along the last dimension.
         tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        tp_rank = None
+        if tp_size > 1 and (tp := get_tp_group_override(parallel_group)):
+            tp_rank, tp_size = tp.rank_in_group, tp.world_size
         self.num_heads = divide(self.total_num_heads, tp_size)
         if tp_size >= self.total_num_kv_heads:
             self.num_kv_heads = 1
@@ -1172,6 +1153,8 @@ class QKVParallelLinear(StackedColumnParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
         )
 
     def _get_shard_offset_mapping(self, loaded_shard_id: str):
@@ -1751,6 +1734,7 @@ class RowParallelLinear(LinearBase):
                         (e.g. model.layers.0.down_proj)
         return_bias: If true, return bias together with outputs in forward pass.
         disable_tp: If true, weights matrix won't be sharded through tp rank.
+        tp_group: Override the group for sharding and output reduction.
 
     """
 
@@ -1770,14 +1754,19 @@ class RowParallelLinear(LinearBase):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        tp_group: GroupCoordinator | None = None,
     ):
-        # Divide the weight matrix along the first dimension.
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        if tp_group is not None:
+            assert not disable_tp
+            self.tp_rank, self.tp_size = tp_group.rank_in_group, tp_group.world_size
+        else:
+            self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
+            self.tp_size = (
+                get_tensor_model_parallel_world_size() if not disable_tp else 1
+            )
         self.input_size_per_partition = divide(input_size, self.tp_size)
         self.output_size_per_partition = output_size
         self.output_partition_sizes = [output_size]
-
         super().__init__(
             input_size,
             output_size,
@@ -1788,7 +1777,10 @@ class RowParallelLinear(LinearBase):
             prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_rank=self.tp_rank,
+            tp_size=self.tp_size,
         )
+        self.tp_group = tp_group
 
         self.input_is_parallel = input_is_parallel
         self.reduce_results = reduce_results
@@ -1885,7 +1877,11 @@ class RowParallelLinear(LinearBase):
         output_parallel = apply_flattened(apply, input_parallel)
 
         if self.reduce_results and self.tp_size > 1:
-            output = tensor_model_parallel_all_reduce(output_parallel)
+            output = (
+                self.tp_group.all_reduce(output_parallel)
+                if self.tp_group is not None
+                else tensor_model_parallel_all_reduce(output_parallel)
+            )
         else:
             output = output_parallel
 

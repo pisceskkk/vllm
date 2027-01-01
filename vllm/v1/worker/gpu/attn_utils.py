@@ -15,13 +15,13 @@ from vllm.config import (
     get_layers_from_vllm_config,
 )
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
     CommonAttentionMetadata,
 )
-from vllm.v1.attention.backends.utils import create_fast_prefill_custom_backend
 from vllm.v1.hisparse.binding import (
     init_hisparse_kv_cache,
     resolve_hisparse_specs,
@@ -30,6 +30,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayerConfig,
     KVCacheSpec,
+    KVCacheViews,
     MambaSpec,
 )
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
@@ -51,6 +52,9 @@ if TYPE_CHECKING:
         BatchExecutionDescriptor,
         CudaGraphManager,
     )
+    from vllm.v1.worker.gpu.pcp_manager import PCPRequestMetadata
+
+logger = init_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +144,8 @@ def get_kv_cache_layer_configs(
     layer_configs: dict[str, KVCacheLayerConfig] = {}
     layer_type = cast(type[Any], AttentionLayerBase)
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
+    parallel_config = vllm_config.parallel_config
+    use_dcp = parallel_config.max_dcp_size > 1
     for layer_name, attn_module in attn_layers.items():
         if attn_module.kv_sharing_target_layer_name:
             # This layer will use KV cache of the sharing target layer.
@@ -149,12 +155,40 @@ def get_kv_cache_layer_configs(
             layer_config = customize_layer_config(
                 attn_module.get_attn_backend(), layer_config, layer_name
             )
+            group_config = parallel_config.for_group(attn_module.parallel_group)
+            if use_dcp and group_config.decode_context_parallel_size == 1:
+                spec = replace(layer_config.spec, dcp_sharded=False)
+                layer_config = replace(layer_config, spec=spec)
             if attn_module.is_draft_layer:
                 layer_config = replace(layer_config, is_draft=True)
             layer_configs[layer_name] = layer_config
     if vllm_config.attention_config.hisparse_config is not None:
         layer_configs = resolve_hisparse_specs(vllm_config, layer_configs, attn_layers)
     return layer_configs
+
+
+def warn_if_kv_cache_dtype_recipe_unused(vllm_config: VllmConfig) -> None:
+    """KV cache dtype recipes assume interleaved full-attention and
+    sliding-window layers; otherwise one of the two dtypes goes unused."""
+    cache_config = vllm_config.cache_config
+    if cache_config.sliding_window_cache_dtype is None:
+        return
+    attn_layers = get_layers_from_vllm_config(vllm_config, Attention)
+    is_sliding = [layer.sliding_window is not None for layer in attn_layers.values()]
+    if any(is_sliding) and not all(is_sliding):
+        return
+    layout, dtype = (
+        ("only sliding-window", cache_config.sliding_window_cache_dtype)
+        if any(is_sliding)
+        else ("no sliding-window", cache_config.cache_dtype)
+    )
+    logger.warning_once(
+        "The KV cache dtype recipe targets models that interleave "
+        "full-attention and sliding-window layers, but this model has %s "
+        "attention layers. Use --kv-cache-dtype %s instead.",
+        layout,
+        dtype,
+    )
 
 
 def get_shared_kv_cache_layers(vllm_config: VllmConfig) -> dict[str, str]:
@@ -235,11 +269,13 @@ def init_attn_backend(
         layer_type = cast(type[Any], AttentionLayerBase)
         attn_layers = get_layers_from_vllm_config(vllm_config, layer_type, layer_names)
 
-        group_map: dict[tuple[tuple[str, str], KVCacheSpec, int], AttentionGroup] = {}
-        group_order: list[tuple[tuple[str, str], KVCacheSpec, int]] = []
+        group_map: dict[
+            tuple[tuple[str, str], KVCacheSpec, int, int], AttentionGroup
+        ] = {}
 
         for layer_name in layer_names:
-            attn_backend = attn_layers[layer_name].get_attn_backend()
+            layer = attn_layers[layer_name]
+            attn_backend = layer.get_attn_backend()
             if (
                 envs.VLLM_BATCH_INVARIANT
                 and not attn_backend.supports_batch_invariance()
@@ -249,26 +285,36 @@ def init_attn_backend(
                     f"{attn_backend.get_name()}."
                 )
             if layer_name in fast_prefill_eligible_layers:
-                attn_backend = create_fast_prefill_custom_backend(
-                    "FastPrefill", attn_backend
-                )
+                attn_backend = attn_backend.get_fast_prefill_backend_cls()
 
             layer_kv_cache_spec = kv_cache_group_spec.kv_cache_specs[layer_name]
 
             # Split on per-rank num_heads_q so layers with different Q-head
             # counts (e.g. a spec-decode draft head and its target) get separate
             # metadata builders.
-            num_heads_q = getattr(attn_layers[layer_name], "num_heads", 0)
-            key = (attn_backend.full_cls_name(), layer_kv_cache_spec, num_heads_q)
+            num_heads_q = getattr(layer, "num_heads", 0)
+            sizes = vllm_config.parallel_config.for_group(
+                getattr(layer, "parallel_group", None)
+            )
+            pcp_size = sizes.prefill_context_parallel_size
+            key = (
+                attn_backend.full_cls_name(),
+                layer_kv_cache_spec,
+                num_heads_q,
+                pcp_size,
+            )
             if key not in group_map:
                 group_map[key] = AttentionGroup(
-                    attn_backend, [layer_name], layer_kv_cache_spec, kv_cache_group_id
+                    attn_backend,
+                    [layer_name],
+                    layer_kv_cache_spec,
+                    kv_cache_group_id,
+                    pcp_size=pcp_size,
                 )
-                group_order.append(key)
             else:
                 group_map[key].layer_names.append(layer_name)
 
-        attn_groups.append([group_map[key] for key in group_order])
+        attn_groups.append(list(group_map.values()))
 
     # Phase 2: pick a kernel block size per kv cache group that is supported
     # by all backends within that group.
@@ -405,7 +451,7 @@ def init_kv_cache(
     block_tables: "BlockTables | None" = None,
     attn_groups: Iterable[AttentionGroup] = (),
     allocate: Callable[[int], torch.Tensor] | None = None,
-) -> dict[str, Any]:
+) -> KVCacheViews:
     allocation_context = kv_cache_allocation_context or nullcontext()
     with allocation_context:
         if vllm_config.attention_config.hisparse_config is not None:
@@ -427,9 +473,10 @@ def init_kv_cache(
                 kernel_block_sizes,
                 allocate=allocate,
             )
-    return bind_kv_caches(
+    bind_kv_caches(
         kv_caches, forward_context, kv_cache_config, vllm_config, attn_groups
     )
+    return kv_caches
 
 
 def bind_kv_caches(
@@ -486,6 +533,8 @@ def build_attn_metadata(
     ubatch_idx: int = 0,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
+    pcp_partitioned: bool = False,
+    pcp_requests: "PCPRequestMetadata | None" = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
@@ -506,24 +555,28 @@ def build_attn_metadata(
     attn_metadata: dict[str, Any] = {}
     token_to_req_indices: torch.Tensor | None = None
     # Mamba groups with the same spec and builder differ only in their state
-    # indices, so later groups re-gather those from the first group's metadata.
-    # Also at capture, so FULL graphs share the batch-level buffers.
-    cached_metadata: dict[tuple[KVCacheSpec, type], Any] = {}
+    # indices (when no detached prefill checkpoints are attached), so later
+    # groups re-gather those from the first group's metadata. Also at capture,
+    # so FULL graphs share the batch-level buffers.
+    cached_metadata: dict[tuple[KVCacheSpec, type, int], Any] = {}
+    # Recurrent state and speculative rollback are indexed by original request.
+    local_specific = model_specific_attn_metadata if pcp_requests is None else None
+    whole_max_seq_len = max_seq_len
+    if pcp_requests is not None and not for_cudagraph_capture:
+        whole_max_seq_len = int(pcp_requests.seq_lens_cpu_upper_bound.max())
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
         groups = groups_with_metadata_builders(attn_groups[i])
         if not groups:
             continue
-        block_table = block_tables[i]
-        slot_mapping = slot_mappings[i]
         # Per-group causal for hybrid drafters (mixed SWA/full attention).
         group_causal = (
             causal if isinstance(causal, (bool, torch.Tensor)) else causal.get(i, True)
         )
 
         common_attn_metadata_extra_kwargs = (
-            model_specific_attn_metadata.get_extra_common_attn_kwargs(i, num_reqs)
-            if model_specific_attn_metadata is not None
+            local_specific.get_extra_common_attn_kwargs(i, num_reqs)
+            if local_specific is not None
             else {}
         )
         # Model-specific metadata (e.g. Mamba hybrid) may supply its own
@@ -537,7 +590,7 @@ def build_attn_metadata(
                 num_logits_indices=fast_prefill.num_logits_indices,
                 max_logits_per_req=fast_prefill.max_logits_per_req,
             )
-        common_attn_metadata = CommonAttentionMetadata(
+        local = CommonAttentionMetadata(
             query_start_loc=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
             seq_lens=seq_lens,
@@ -546,9 +599,11 @@ def build_attn_metadata(
             num_reqs=num_reqs,
             num_actual_tokens=num_tokens,
             max_query_len=max_query_len,
-            block_table_tensor=block_table,
-            slot_mapping=slot_mapping,
+            block_table_tensor=block_tables[i],
+            slot_mapping=slot_mappings[i],
             causal=group_causal,
+            pcp_partitioned=pcp_partitioned,
+            pcp=pcp_requests.layout if pcp_requests is not None else None,
             dcp_local_seq_lens=dcp_local_seq_lens,
             dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
             positions=positions,
@@ -560,16 +615,35 @@ def build_attn_metadata(
             **common_attn_metadata_extra_kwargs,
         )
 
+        whole = None
         for attn_group in groups:
+            common_attn_metadata = local
+            specific = local_specific
+            if pcp_requests is not None and attn_group.pcp_size == 1:
+                specific = model_specific_attn_metadata
+                if whole is None:
+                    whole = _whole_request_metadata(
+                        pcp_requests, i, group_causal, specific, whole_max_seq_len
+                    )
+                common_attn_metadata = whole
+
             attn_metadata_builder = attn_group.get_metadata_builder(ubatch_idx)
             reuse_key = None
-            if attn_metadata_builder.supports_update_block_table and isinstance(
-                attn_group.kv_cache_spec, MambaSpec
+            if (
+                attn_metadata_builder.supports_update_block_table
+                and isinstance(attn_group.kv_cache_spec, MambaSpec)
+                and common_attn_metadata.mamba_prefill_checkpoints is None
             ):
-                reuse_key = (attn_group.kv_cache_spec, type(attn_metadata_builder))
+                reuse_key = (
+                    attn_group.kv_cache_spec,
+                    type(attn_metadata_builder),
+                    attn_group.pcp_size,
+                )
             if reuse_key in cached_metadata:
                 metadata = attn_metadata_builder.update_block_table(
-                    cached_metadata[reuse_key], block_table, slot_mapping
+                    cached_metadata[reuse_key],
+                    common_attn_metadata.block_table_tensor,
+                    common_attn_metadata.slot_mapping,
                 )
             elif for_cudagraph_capture:
                 metadata = attn_group.build_metadata_for_cudagraph_capture(
@@ -577,11 +651,11 @@ def build_attn_metadata(
                 )
             else:
                 attn_metadata_extra_kwargs = (
-                    model_specific_attn_metadata.get_extra_attn_kwargs(
+                    specific.get_extra_attn_kwargs(
                         attn_metadata_builder,
-                        num_reqs,
+                        common_attn_metadata.num_reqs,
                     )
-                    if model_specific_attn_metadata is not None
+                    if specific is not None
                     else {}
                 )
                 metadata = attn_group.build_metadata(
@@ -591,5 +665,37 @@ def build_attn_metadata(
                 cached_metadata[reuse_key] = metadata
             for layer_name in attn_group.layer_names:
                 attn_metadata[layer_name] = metadata
-        token_to_req_indices = common_attn_metadata._token_to_req_indices_cache
+        token_to_req_indices = local._token_to_req_indices_cache
     return attn_metadata
+
+
+def _whole_request_metadata(
+    rows: "PCPRequestMetadata",
+    group_id: int,
+    causal: bool | torch.Tensor,
+    specific: ModelSpecificAttnMetadata | None,
+    max_seq_len: int,
+) -> CommonAttentionMetadata:
+    extra = (
+        specific.get_extra_common_attn_kwargs(group_id, rows.num_reqs)
+        if specific is not None
+        else {}
+    )
+    if "is_prefilling" not in extra:
+        extra["is_prefilling"] = torch.from_numpy(rows.is_prefilling_np)
+    return CommonAttentionMetadata(
+        query_start_loc=rows.query_start_loc,
+        query_start_loc_cpu=rows.query_start_loc_cpu,
+        seq_lens=rows.seq_lens,
+        seq_lens_cpu_upper_bound=rows.seq_lens_cpu_upper_bound,
+        num_reqs=rows.num_reqs,
+        num_actual_tokens=rows.layout.num_tokens,
+        max_query_len=rows.max_query_len,
+        max_seq_len=max_seq_len,
+        block_table_tensor=rows.block_tables[group_id],
+        slot_mapping=rows.slot_mappings[group_id],
+        causal=causal,
+        pcp=rows.layout,
+        positions=rows.positions,
+        **extra,
+    )
